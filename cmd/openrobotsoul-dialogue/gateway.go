@@ -303,6 +303,8 @@ func (g *gateway) dispatch(ctx context.Context, req request, payload map[string]
 		if err := g.store.Note(req.SessionKey, req.EventID, req.Text, req.UserText); err != nil {
 			return nil, false, err
 		}
+		// Action/runtime results arrive here. Compress as soon as history is near
+		// the budget so the next user utterance does not pay for overflow first.
 		g.context.maybeStartSummary(req.SessionKey)
 		return map[string]any{"recorded": true}, false, nil
 	case "clear":

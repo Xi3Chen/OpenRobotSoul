@@ -1,0 +1,31 @@
+[Unit]
+Description=OpenRobotSoul Dashboard (HTTPS operator UI + voice)
+Documentation=file:///home/unitree/WZJCode/OpenRobotSoul/docs/deployment-guide.zh-CN.md
+After=network-online.target sound.target
+Wants=network-online.target sound.target
+# PulseAudio is per-user; the unitree session must be active (or linger enabled)
+# so /run/user/1000/pulse/native exists before the DJI Mic RX can be opened.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=unitree
+Group=unitree
+SupplementaryGroups=audio video
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=HOME=/home/unitree
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/home/unitree/.openrobotsoul-go2.env
+WorkingDirectory=/home/unitree/WZJCode/OpenRobotSoul
+# start-dashboard.sh detects INVOCATION_ID and runs the dashboard in the foreground.
+ExecStart=/home/unitree/WZJCode/OpenRobotSoul/start-dashboard.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+KillMode=mixed
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

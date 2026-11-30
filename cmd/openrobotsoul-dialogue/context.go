@@ -143,7 +143,9 @@ func newReliableContextWithOptions(store *ledger, provider providers.LLMProvider
 	if summaryBudget <= 0 {
 		summaryBudget = summaryMaxTokens
 	}
-	return &reliableContext{store: store, provider: provider, model: model, budget: budget, summaryBudget: summaryBudget, threshold: 20, ctx: ctx, cancel: cancel, jobs: map[string]*summaryJob{}}
+	// Compress after runtime notes once history is near the budget, not only on
+	// the next user decide turn. Entry count is a secondary early trigger.
+	return &reliableContext{store: store, provider: provider, model: model, budget: budget, summaryBudget: summaryBudget, threshold: 8, ctx: ctx, cancel: cancel, jobs: map[string]*summaryJob{}}
 }
 
 func (c *reliableContext) Assemble(ctx context.Context, request *agent.AssembleRequest) (*agent.AssembleResponse, error) {
@@ -194,9 +196,19 @@ func (c *reliableContext) Compact(ctx context.Context, request *agent.CompactReq
 	return nil
 }
 
+func (c *reliableContext) nearLimitTokens() int {
+	// Start background compression before the next decide needs a full third of
+	// the window, so action-result notes shrink history while the robot is idle.
+	near := c.budget / 4
+	if near < 1024 {
+		near = 1024
+	}
+	return near
+}
+
 func (c *reliableContext) maybeStartSummary(key string) {
 	state := c.store.snapshot(key)
-	if len(state.Entries) >= c.threshold || stateTokens(state) >= c.budget/3 {
+	if len(state.Entries) >= c.threshold || stateTokens(state) >= c.nearLimitTokens() {
 		c.startSummary(key)
 	}
 }

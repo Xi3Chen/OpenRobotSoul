@@ -72,6 +72,20 @@ func (p *recordingProvider) snapshotCalls() [][]providers.Message {
 	return result
 }
 
+func TestNearLimitTokensStartsSummaryBeforeDecideOverflow(t *testing.T) {
+	c := newReliableContextWithOptions(nil, nil, "test-model", 4096, 512)
+	if got := c.nearLimitTokens(); got != 1024 {
+		t.Fatalf("nearLimitTokens=%d, want 1024", got)
+	}
+	c = newReliableContextWithOptions(nil, nil, "test-model", 32768, 4096)
+	if got := c.nearLimitTokens(); got != 8192 {
+		t.Fatalf("nearLimitTokens=%d, want 8192", got)
+	}
+	if c.threshold != 8 {
+		t.Fatalf("threshold=%d, want 8 for post-action compaction", c.threshold)
+	}
+}
+
 func TestAsyncSummaryDoesNotLoseConcurrentMessages(t *testing.T) {
 	l, _ := testLedger(t)
 	for _, id := range []string{"a", "b", "c"} {

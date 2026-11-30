@@ -5,7 +5,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from robotsoul.voice.audio import resolve_pulse_source
+from robotsoul.voice.audio import resolve_pulse_sink, resolve_pulse_source
 from robotsoul.voice.config import load_voice_config
 from robotsoul.voice.core import AudioFrame, BoundedPcmBuffer, CaptureArbiter, CaptureState, ConversationGate, RuntimeTextExecutor
 from robotsoul.voice.factory import _device_id
@@ -91,6 +91,19 @@ class VoiceCoreTests(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True):
             self.assertIsNone(_device_id("default", "ROBOTSOUL_VOICE_INPUT_DEVICE"))
 
+    def test_usb_speaker_selects_the_usb_playback_sink(self):
+        listing = (
+            "0\talsa_output.platform-sound.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED\n"
+            "1\talsa_output.usb-Generic_USB2.0_Device_20170726905923-01.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 48000Hz\tSUSPENDED\n"
+        )
+        completed = type("Completed", (), {"returncode": 0, "stdout": listing})()
+        with patch("robotsoul.voice.audio.shutil.which", return_value="pactl"), patch(
+            "robotsoul.voice.audio.subprocess.run", return_value=completed
+        ):
+            sink = resolve_pulse_sink("usb-speaker")
+        self.assertEqual(sink, "alsa_output.usb-Generic_USB2.0_Device_20170726905923-01.analog-stereo")
+        self.assertEqual(resolve_pulse_sink("alsa_output.platform-sound.analog-stereo"), "alsa_output.platform-sound.analog-stereo")
+
     def test_usb_microphone_prefers_the_wireless_receiver_source(self):
         listing = (
             "0\talsa_input.usb-Generic_USB_Audio-00.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 48000Hz\tSUSPENDED\n"
@@ -103,6 +116,100 @@ class VoiceCoreTests(unittest.TestCase):
         ):
             source = resolve_pulse_source("usb-microphone")
         self.assertIn("Wireless_Mic_Rx", source or "")
+
+    def test_usb_microphone_matches_numeric_alsa_source_for_dji_rx(self):
+        # Jetson often exposes a freshly plugged DJI RX as alsa_input.N.analog-stereo
+        # without "usb" in the Pulse source name; properties still identify it.
+        full_listing = """
+Source #4
+	Name: alsa_input.2.analog-stereo
+	Description: Wireless Mic Rx Analog Stereo
+	Properties:
+		device.bus = "usb"
+		device.product.name = "Wireless Mic Rx"
+		udev.id = "usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01"
+		alsa.card_name = "Wireless Mic Rx"
+Source #1
+	Name: alsa_input.platform-sound.analog-stereo
+	Description: Built-in Audio Analog Stereo
+	Properties:
+		device.form_factor = "internal"
+"""
+        short_listing = (
+            "1\talsa_input.platform-sound.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED\n"
+            "4\talsa_input.2.analog-stereo\tmodule-alsa-card.c\ts24le 2ch 48000Hz\tIDLE\n"
+        )
+
+        def fake_run(command, **_kwargs):
+            args = list(command)
+            if "cards" in args:
+                return type("Completed", (), {"returncode": 0, "stdout": ""})()
+            if "short" in args:
+                return type("Completed", (), {"returncode": 0, "stdout": short_listing})()
+            return type("Completed", (), {"returncode": 0, "stdout": full_listing})()
+
+        with patch("robotsoul.voice.audio.shutil.which", return_value="pactl"), patch(
+            "robotsoul.voice.audio.subprocess.run", side_effect=fake_run
+        ):
+            source = resolve_pulse_source("usb-microphone")
+        self.assertEqual(source, "alsa_input.2.analog-stereo")
+
+    def test_pulse_capture_probe_requires_usb_microphone_and_reresolves_after_close(self):
+        from robotsoul.voice.audio import PulseAudioCapture
+
+        listing_without = (
+            "0\talsa_input.platform-sound.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED\n"
+        )
+        listing_with = (
+            "0\talsa_input.platform-sound.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED\n"
+            "1\talsa_input.usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01.analog-stereo\tmodule-alsa-card.c\ts24le 2ch 48000Hz\tSUSPENDED\n"
+        )
+        processes = []
+
+        class FakeProcess:
+            def __init__(self, command):
+                self.command = command
+                self.stdout = self
+                self.stderr = self
+
+            def read(self, _size):
+                return b""
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                return None
+
+            def kill(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(command, **_kwargs):
+            process = FakeProcess(command)
+            processes.append(process)
+            return process
+
+        capture = PulseAudioCapture(lambda *_: None, device="usb-microphone")
+        with patch("robotsoul.voice.audio.shutil.which", return_value="/usr/bin/pactl"), patch(
+            "robotsoul.voice.audio.subprocess.run",
+            return_value=type("Completed", (), {"returncode": 0, "stdout": listing_without})(),
+        ):
+            self.assertFalse(capture.probe())
+        with patch("robotsoul.voice.audio.shutil.which", return_value="/usr/bin/pactl"), patch(
+            "robotsoul.voice.audio.subprocess.run",
+            return_value=type("Completed", (), {"returncode": 0, "stdout": listing_with})(),
+        ), patch("robotsoul.voice.audio.subprocess.Popen", side_effect=fake_popen):
+            self.assertTrue(capture.probe())
+            capture.open()
+            self.assertIn("Wireless_Mic_Rx", str(capture.device))
+            capture.close()
+            self.assertEqual(capture.device, "usb-microphone")
+            capture.open()
+        self.assertEqual(len(processes), 2)
+        self.assertTrue(any("Wireless_Mic_Rx" in part for part in processes[1].command))
 
     def test_local_capture_is_exclusive_with_call_and_old_frames_are_rejected(self):
         device = FakeCapture()

@@ -107,7 +107,16 @@ func loadProvider(path string) (providers.LLMProvider, string, time.Duration, di
 	default:
 		return nil, "", 0, dialogueOptions{}, fmt.Errorf("unsupported dialogue provider %q", providerName)
 	}
-	modelConfig := &config.ModelConfig{ModelName: "dialogue", Provider: providerName, Model: settings.Model, APIBase: strings.TrimRight(settings.BaseURL, "/"), RequestTimeout: settings.TimeoutSeconds, APIKeys: config.SimpleSecureStrings(settings.APIKey)}
+	modelConfig := &config.ModelConfig{
+		ModelName: "dialogue", Provider: providerName, Model: settings.Model,
+		APIBase: strings.TrimRight(settings.BaseURL, "/"), RequestTimeout: settings.TimeoutSeconds,
+		APIKeys: config.SimpleSecureStrings(settings.APIKey), ThinkingLevel: settings.ThinkingLevel,
+	}
+	// DeepSeek-flash defaults to hidden reasoning. Force the request body off when
+	// configured, including summary/review calls that bypass AgentLoop options.
+	if settings.ThinkingLevel == "off" {
+		modelConfig.ExtraBody = map[string]any{"thinking": map[string]any{"type": "disabled"}}
+	}
 	provider, model, err := providers.CreateProviderFromConfig(modelConfig)
 	return provider, model, time.Duration(settings.TimeoutSeconds) * time.Second, dialogueOptions{
 		ProviderName: providerName, APIMethod: settings.APIMethod, ContextWindow: settings.ContextWindow,

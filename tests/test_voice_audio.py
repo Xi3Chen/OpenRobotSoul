@@ -66,6 +66,22 @@ class PulseAudioStreamingTests(unittest.TestCase):
         self.assertTrue(processes[0].closed)
         self.assertIsNone(output._process)
 
+    def test_usb_speaker_alias_is_resolved_before_playback(self):
+        processes = []
+
+        def fake_popen(command, **kwargs):
+            process = FakeProcess(command)
+            processes.append(process)
+            return process
+
+        output = PulseAudioOutput(device="usb-speaker")
+        with patch("robotsoul.voice.audio.shutil.which", return_value="/usr/bin/pacat"), \
+                patch("robotsoul.voice.audio.resolve_pulse_sink", return_value="alsa_output.usb-device.analog-stereo"), \
+                patch("robotsoul.voice.audio.subprocess.Popen", side_effect=fake_popen):
+            output.start(22050)
+            output.stop()
+        self.assertIn("--device=alsa_output.usb-device.analog-stereo", processes[0].command)
+
     def test_write_before_start_is_refused(self):
         with self.assertRaises(VoiceAudioError):
             PulseAudioOutput().write((0.0,))

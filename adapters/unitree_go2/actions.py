@@ -51,7 +51,7 @@ _MOVE_DISTANCE = {
     "vx": _number(-2.5, 3.8),
     "vy": _number(-1.0, 1.0),
     "vyaw": _number(-4.0, 4.0),
-    "distance_m": _number(0.2, 8.0),
+    "distance_m": _number(0.2, 20.0),
 }
 _LEVEL = {"level": _number(-1, 1)}
 _VOLUME = {"volume": _number(0, 10)}
@@ -162,56 +162,165 @@ def _action(
     )
 
 
-# Meanings taken from adapters/unitree_sdk2:
-# - example/go2/go2_sport_client.cpp comments
-# - example/go2w/go2w_sport_client.cpp option comments and the Move note
-# - include/unitree/robot/go2/sport/sport_client.hpp method names and parameters
-# Methods without a comment keep the SDK name and do not add an unverified body effect.
+# Meanings taken from adapters/unitree_sdk2 examples/headers, Dashboard labels, and
+# observed Go2 behavior. Keep the SDK method name for traceability; always add the
+# colloquial Chinese mapping the dialogue agent needs to match user speech.
 _SDK_DESCRIPTION = {
-    "stop_move": "停止高层速度运动。SDK 示例 go2w_sport_client.cpp 注释为「停止运动」，不是卸力。",
+    "stop_move": (
+        "停止当前高层速度运动。口语：停下、停止、别走了、别动了。"
+        "SportClient::StopMove()；SDK 示例注释为「停止运动」，只停速度命令，不是卸力急停。"
+        "parameters 为空。"
+    ),
     "balance_stand": (
-        "进入平衡站立。SDK 示例注释为「平衡站立」；go2_sport_client.cpp 写明该姿态可由 roll、pitch、yaw 调整。"
+        "进入平衡站立。口语：平衡站立、站稳。"
+        "SDK 示例注释为「平衡站立」；go2_sport_client.cpp 写明该姿态可由 roll、pitch、yaw 调整。"
         "调用 sport.euler 保持某个姿态角前先进入此模式。"
         "点头、摇头、歪头请用 expression.nod / expression.shake_head / expression.tilt_head，不要手拼 Euler 序列。"
+        "parameters 为空。"
     ),
     "stand_up": (
         "切换到站立锁定。口语：站起来、起立、站立、起来。"
         "SDK 示例 go2w_sport_client.cpp 注释为「站立锁定」，go2_sport_client.cpp 注释为 position stand up，也作为默认站立。"
         "parameters 为空。若用户同时要求转向，先本技能再接 motion.turn_*，不要追问。"
     ),
-    "stand_down": "趴下。SDK 示例注释为「趴下」和 position stand down。",
-    "sit": "请求坐下。SDK 示例 go2_sport_client.cpp 将 Sit() 列为特殊动作，头文件没有更多说明。",
-    "rise_sit": "请求从坐姿起身。SDK 示例将 RiseSit() 列为特殊动作，头文件没有更多说明。",
-    "hello": "SportClient::Hello()。SDK 只有方法名，无参数，头文件没有肢体动作说明。",
-    "stretch": "SportClient::Stretch()。SDK 只有方法名，无参数，头文件没有肢体动作说明。",
-    "content": "SportClient::Content()。SDK 只有方法名，无参数，头文件没有说明具体表现。",
-    "heart": "SportClient::Heart()。SDK 只有方法名，无参数，头文件没有说明具体表现。",
-    "scrape": "SportClient::Scrape()。SDK 只有方法名，无参数，头文件没有说明具体表现。",
-    "free_walk": "SportClient::FreeWalk()。SDK 只有方法名，无参数，头文件没有进一步说明。",
-    "static_walk": "SportClient::StaticWalk()。SDK 只有方法名，无参数，头文件没有进一步说明。",
-    "trot_run": "SportClient::TrotRun()。SDK 只有方法名，无参数，头文件没有进一步说明。",
-    "economic_gait": "SportClient::EconomicGait()。SDK 只有方法名，无参数，头文件没有进一步说明。",
-    "recovery_stand": "恢复站立。SDK 示例注释为「恢复站立」和 recovery stand。",
-    "front_flip": "SportClient::FrontFlip()，前空翻。无参数，头文件没有更多说明。",
-    "front_jump": "SportClient::FrontJump()，向前跳。无参数，头文件没有更多说明。",
-    "front_pounce": "SportClient::FrontPounce()，向前扑。无参数，头文件没有更多说明。",
-    "dance1": "SportClient::Dance1()，舞蹈动作 1。无参数，头文件没有说明舞步内容。",
-    "dance2": "SportClient::Dance2()，舞蹈动作 2。无参数，头文件没有说明舞步内容。",
-    "left_flip": "SportClient::LeftFlip()，向左侧翻。无参数，头文件没有更多说明。",
-    "back_flip": "SportClient::BackFlip()，后空翻。无参数，头文件没有更多说明。",
-    "switch_avoid_mode": "SportClient::SwitchAvoidMode()，切换避障模式。无参数，头文件没有说明切换后的具体模式。",
-    "pose": "SportClient::Pose(flag)。enabled 为真时进入，为假时退出。头文件没有说明姿势内容。",
-    "classic_walk": "SportClient::ClassicWalk(flag)，经典步态。enabled 为真时进入，为假时退出。头文件没有更多说明。",
-    "switch_joystick": "SportClient::SwitchJoystick(flag)，切换手柄控制。enabled 为真时启用，为假时关闭。",
-    "handstand": "SportClient::HandStand(flag)，倒立。enabled 为真时进入，为假时退出。",
-    "free_bound": "SportClient::FreeBound(flag)，自由弹跳。enabled 为真时进入，为假时退出。头文件没有更多说明。",
-    "free_jump": "SportClient::FreeJump(flag)，自由跳跃。enabled 为真时进入，为假时退出。头文件没有更多说明。",
-    "free_avoid": "SportClient::FreeAvoid(flag)，行走时避让。enabled 为真时进入，为假时退出。头文件没有说明具体避让行为。",
-    "walk_upright": "SportClient::WalkUpright(flag)，直立行走。enabled 为真时进入，为假时退出。头文件没有更多说明。",
-    "cross_step": "SportClient::CrossStep(flag)，交叉步。enabled 为真时进入，为假时退出。头文件没有更多说明。",
-    "auto_recover_set": "SportClient::AutoRecoverSet(flag)，设置摔倒后是否自动恢复。enabled 为真时开启，为假时关闭。",
+    "stand_down": (
+        "趴下/卧倒。口语：趴下、卧倒、趴着、趴着休息。"
+        "SportClient::StandDown()；SDK 示例注释为「趴下」和 position stand down。"
+        "parameters 为空。"
+    ),
+    "sit": (
+        "坐下。口语：坐下、坐着、坐一会儿。"
+        "SportClient::Sit()；SDK 示例列为特殊动作。parameters 为空。"
+    ),
+    "rise_sit": (
+        "从坐姿起身回到站立。口语：坐着起来、从坐姿起来、起来站好。"
+        "SportClient::RiseSit()；SDK 示例列为特殊动作。parameters 为空。"
+    ),
+    "hello": (
+        "打招呼/挥手问好。口语：打招呼、打个招呼、挥手、问好、hello、嗨一下。"
+        "SportClient::Hello()；无参数。完成状态为名义估计，不是姿态传感器验证。"
+    ),
+    "stretch": (
+        "伸懒腰/舒展身体。口语：伸懒腰、拉伸一下、舒展一下、活动一下筋骨。"
+        "SportClient::Stretch()；无参数。完成状态为名义估计，不是姿态传感器验证。"
+    ),
+    "content": (
+        "表现开心。口语：开心一下、表现开心、高兴一下、开心点。"
+        "SportClient::Content()；无参数。完成状态为名义估计，不是姿态传感器验证。"
+    ),
+    "heart": (
+        "比心。口语：比心、做个心、比个心、爱心、heart。"
+        "SportClient::Heart()；无参数。完成状态为名义估计，不是姿态传感器验证。"
+    ),
+    "scrape": (
+        "作揖/行礼。口语：作揖、作个揖、行礼、鞠个躬。"
+        "SportClient::Scrape()；无参数。完成状态为名义估计，不是姿态传感器验证。"
+    ),
+    "free_walk": (
+        "进入灵动/自由行走步态。口语：灵动行走、自由行走、放开走。"
+        "SportClient::FreeWalk()；无参数。这是步态切换，不是按距离或按时间走路；"
+        "要走一段距离用 sport.move_distance，要走一段时间用 sport.move。"
+    ),
+    "static_walk": (
+        "进入静步行走步态。口语：静步行走、静态行走、稳一点走。"
+        "SportClient::StaticWalk()；无参数。这是步态切换，不是按距离移动命令。"
+    ),
+    "trot_run": (
+        "进入小跑步态。口语：小跑、慢跑、跑起来、小跑前进。"
+        "SportClient::TrotRun()；无参数。这是步态切换；具体路程仍需配 sport.move / sport.move_distance。"
+    ),
+    "economic_gait": (
+        "进入节能步态。口语：节能步态、省电走、省电模式走路。"
+        "SportClient::EconomicGait()；无参数。这是步态切换，不是立刻开始移动。"
+    ),
+    "recovery_stand": (
+        "摔倒后恢复站立。口语：恢复站立、摔倒站起来、自己站起来。"
+        "SportClient::RecoveryStand()；SDK 示例注释为「恢复站立」。parameters 为空。"
+    ),
+    "front_flip": (
+        "前空翻。口语：前空翻、向前翻、翻个跟头。"
+        "SportClient::FrontFlip()；无参数。confirm 风险级，需宿主复核；需要较大空地。"
+    ),
+    "front_jump": (
+        "向前跳。口语：向前跳、往前跳、跳一下。"
+        "SportClient::FrontJump()；无参数。confirm 风险级，需宿主复核。"
+    ),
+    "front_pounce": (
+        "向前扑。口语：向前扑、往前扑、扑一下。"
+        "SportClient::FrontPounce()；无参数。confirm 风险级，需宿主复核。"
+    ),
+    "dance1": (
+        "跳舞蹈动作一。口语：跳舞、跳个舞、舞蹈一、跳第一支舞。"
+        "SportClient::Dance1()；无参数。未指定哪支舞时可用本技能；用户明确要另一支舞时用 sport.dance2。"
+        "完成状态为名义估计。"
+    ),
+    "dance2": (
+        "跳舞蹈动作二。口语：舞蹈二、换个舞、跳第二支舞。"
+        "SportClient::Dance2()；无参数。完成状态为名义估计。"
+    ),
+    "left_flip": (
+        "向左侧翻。口语：侧翻、向左翻、左边翻个跟头。"
+        "SportClient::LeftFlip()；无参数。confirm 风险级，需宿主复核。"
+    ),
+    "back_flip": (
+        "后空翻。口语：后空翻、向后翻、往后翻。"
+        "SportClient::BackFlip()；无参数。confirm 风险级，需宿主复核。"
+    ),
+    "switch_avoid_mode": (
+        "切换 Sport 层避障相关运动模式。口语：切换避障模式。"
+        "SportClient::SwitchAvoidMode()；无参数。confirm 风险级。"
+        "这不是避障服务总开关；打开/关闭机身避障服务请用 obstacles.avoid_set。"
+    ),
+    "pose": (
+        "进入或退出摆姿势模式。口语：摆姿势、摆个姿势、退出姿势。"
+        "SportClient::Pose(flag)；enabled=true 进入，enabled=false 退出。"
+        "头文件未详述具体造型；不要把它当成比心/打招呼/作揖，那些用 sport.heart / sport.hello / sport.scrape。"
+    ),
+    "classic_walk": (
+        "进入或退出经典步态。口语：经典步态、普通走路模式。"
+        "SportClient::ClassicWalk(flag)；enabled=true 进入，enabled=false 退出。"
+    ),
+    "switch_joystick": (
+        "切换是否允许手柄控制。口语：打开手柄控制、关闭手柄、允许遥控器。"
+        "SportClient::SwitchJoystick(flag)；enabled=true 启用，enabled=false 关闭。"
+        "confirm 风险级，可能改变控制源。"
+    ),
+    "handstand": (
+        "进入或退出倒立。口语：倒立、倒过来、取消倒立。"
+        "SportClient::HandStand(flag)；enabled=true 进入，enabled=false 退出。"
+        "confirm 风险级，需宿主复核。"
+    ),
+    "free_bound": (
+        "进入或退出自由弹跳。口语：弹跳、自由弹跳、蹦蹦跳跳。"
+        "SportClient::FreeBound(flag)；enabled=true 进入，enabled=false 退出。"
+        "confirm 风险级，需宿主复核。"
+    ),
+    "free_jump": (
+        "进入或退出自由跳跃。口语：自由跳跃、连续跳、开始跳跃。"
+        "SportClient::FreeJump(flag)；enabled=true 进入，enabled=false 退出。"
+        "confirm 风险级，需宿主复核。"
+    ),
+    "free_avoid": (
+        "进入或退出行走时主动避让。口语：走路避让、边走边躲、打开行走避让。"
+        "SportClient::FreeAvoid(flag)；enabled=true 进入，enabled=false 退出。"
+        "这不是避障服务总开关；服务级开关用 obstacles.avoid_set。"
+    ),
+    "walk_upright": (
+        "进入或退出直立行走。口语：直立走、立起来走、取消直立走。"
+        "SportClient::WalkUpright(flag)；enabled=true 进入，enabled=false 退出。"
+    ),
+    "cross_step": (
+        "进入或退出交叉步。口语：交叉步、交叉着走。"
+        "SportClient::CrossStep(flag)；enabled=true 进入，enabled=false 退出。"
+    ),
+    "auto_recover_set": (
+        "设置摔倒后是否自动恢复站立。口语：打开自动恢复、关闭自动恢复、摔倒自己起来。"
+        "SportClient::AutoRecoverSet(flag)；enabled=true 开启，enabled=false 关闭。"
+        "confirm 风险级。查询当前状态用 sport.auto_recover_get。"
+    ),
     "obstacles_avoid_set": (
         "ObstaclesAvoidClient::SwitchSet(enable)，打开或关闭机身避障服务。"
+        "口语：打开避障、关闭避障、关掉避障保护。"
         "enabled 为真时开启服务，为假时关闭服务。关闭会去掉机身避障保护，属于高危操作；"
         "仅 Dashboard 操作员可执行，并需重新输入当前账户密码。"
         "这与 sport.switch_avoid_mode / sport.free_avoid 不同：后两者不替代本服务总开关。"
@@ -232,16 +341,28 @@ _SDK_DESCRIPTION = {
         "一次连续移动只调用一次，不要拆成多步。"
     ),
     "move_distance": (
-        "按距离直线移动；vx/vy/vyaw 含义同 sport.move，必须提供三个速度分量和 distance_m（0.2 到 8 米）。"
+        "按距离直线移动；vx/vy/vyaw 含义同 sport.move，必须提供三个速度分量和 distance_m（0.2 到 20 米）。"
         "distance_m 始终是正的水平路程目标；前进/后退/侧移方向由速度分量决定，SDK 未标明速度单位。"
         "纯后退优先用 motion.back_up；纯左右侧移优先用 motion.strafe_left / motion.strafe_right。"
         "只改变朝向用 motion.turn_*；任意角度原地转用 sport.move 的 vyaw。"
         "宿主融合机体位置与雷达里程计，只有读数一致到达目标并成功请求 StopMove 才算完成；传感器缺失/不一致或截止时间到仍未到位都会失败。"
+        "驱动层会按约 2 秒周期内部重发 Move，直到融合位移达到目标；上限 20 米是单次技能边界，不是要求调用方分段。"
         "一次移动只调用一次，不要拆成多步。位置按米解释，坐标系未另行换算。"
     ),
-    "speed_level": "SportClient::SpeedLevel(level)，速度档位。SDK 示例注释为「速度档位」，没有说明每个档位对应的速度。",
-    "auto_recover_get": "SportClient::AutoRecoverGet()，查询摔倒后自动恢复开关的当前值。",
-    "set_volume": "VuiClient::SetVolume(level)，设置机身音量。volume 为整数，官方文档取值范围 0~10，0 为静音，10 为最大。",
+    "speed_level": (
+        "设置速度档位。口语：走快一点、走慢一点、加速、减速、调速度。"
+        "SportClient::SpeedLevel(level)；level 为整数 -1、0 或 1。"
+        "通常 1=更快、0=默认、-1=更慢；SDK 未给出每个档位的精确米每秒。"
+        "这只改速度档，不会单独开始走路；走路仍用 sport.move / sport.move_distance。"
+    ),
+    "auto_recover_get": (
+        "查询摔倒后自动恢复开关的当前值。口语：自动恢复开了吗、查一下自动恢复。"
+        "SportClient::AutoRecoverGet()；无参数。设置请用 sport.auto_recover_set。"
+    ),
+    "set_volume": (
+        "设置机身音量。口语：调音量、声音大一点、声音小一点、静音、音量最大。"
+        "VuiClient::SetVolume(level)；volume 为整数 0~10，0 为静音，10 为最大。"
+    ),
 }
 
 
@@ -302,8 +423,8 @@ SPORT_ACTIONS: tuple[SportAction, ...] = (
         skill="sport.move_distance",
         description=_SDK_DESCRIPTION["move_distance"],
         completion="measured",
-        estimate_ms=20000,
-        timeout_ms=90000,
+        estimate_ms=40000,
+        timeout_ms=120000,
     ),
     _action(
         "move", "turn", RiskLevel.NORMAL,

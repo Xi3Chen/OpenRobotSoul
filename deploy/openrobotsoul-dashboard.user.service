@@ -1,0 +1,26 @@
+[Unit]
+Description=OpenRobotSoul Dashboard (HTTPS operator UI + voice)
+Documentation=file:///home/unitree/WZJCode/OpenRobotSoul/docs/deployment-guide.zh-CN.md
+After=default.target sound.target pulseaudio.service
+Wants=sound.target pulseaudio.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+# Ensure PulseAudio clients find the user daemon (DJI Mic RX appears as a USB source).
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+EnvironmentFile=-%h/.openrobotsoul-go2.env
+WorkingDirectory=/home/unitree/WZJCode/OpenRobotSoul
+# start-dashboard.sh detects INVOCATION_ID and runs the dashboard in the foreground.
+ExecStart=/home/unitree/WZJCode/OpenRobotSoul/start-dashboard.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+KillMode=mixed
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

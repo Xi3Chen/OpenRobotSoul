@@ -421,6 +421,12 @@ class SherpaVoiceEngine:
         if not text.strip():
             raise ValueError("text must not be empty")
         self._ensure_loaded()
+        return self.synthesize_speech(text)
+
+    def synthesize_speech(self, text: str) -> SynthesizedAudio:
+        """Synthesize through the speech API without loading the local wake model."""
+        if not text.strip():
+            raise ValueError("text must not be empty")
         if self._speech is None:
             raise VoiceEngineError("Speech API is not configured")
         samples, sample_rate = self._speech.synthesize(text)

@@ -13,7 +13,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -1432,6 +1432,8 @@ def run_dashboard(
         print("Loopback development only; mobile microphone access requires HTTPS.")
     voice_state = "已接入" if voice_service is not None else "未接入"
     runtime_log("Dashboard", "Info", f"监听已开始 {scheme}://{host}:{port} voice={voice_state}")
+    if voice_service is not None:
+        Thread(target=_announce_ready, args=(voice_service,), name="startup-greeting", daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1439,3 +1441,15 @@ def run_dashboard(
     finally:
         runtime_log("Dashboard", "Info", "停止")
         server.server_close()
+
+
+def _announce_ready(voice_service: Any) -> None:
+    from robotsoul.runlog import log as runtime_log
+
+    announce = getattr(voice_service, "announce_ready", None)
+    if not callable(announce):
+        return
+    try:
+        announce()
+    except Exception as exc:  # noqa: BLE001 - greeting must not take down the dashboard
+        runtime_log("Voice", "Warning", f"就绪问候失败：{exc}")

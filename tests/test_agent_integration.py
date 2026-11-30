@@ -584,6 +584,9 @@ class VoiceTaskIntegrationTests(unittest.TestCase):
         data = Path(__file__).resolve().parents[1] / "robotsoul" / "data"
         with patch("robotsoul.voice.factory.SoundDeviceCapture", return_value=FakeCapture()), patch(
             "robotsoul.voice.factory.SoundDeviceOutput"
+        ), patch(
+            "robotsoul.voice.factory.prepare_local_tts",
+            side_effect=lambda speech, **_kwargs: (speech, None),
         ), patch("robotsoul.voice.factory.SherpaVoiceEngine", return_value=FakeEngine()), patch(
             "robotsoul.voice.factory.resolve_playback_output", return_value=Mock()
         ), patch("robotsoul.voice.factory.shutil.which", return_value=None), patch(

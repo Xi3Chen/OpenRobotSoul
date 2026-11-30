@@ -16,12 +16,14 @@ from robotsoul.voice.audio import (
     PulseAudioOutput,
     SoundDeviceCapture,
     SoundDeviceOutput,
+    resolve_pulse_sink,
 )
 from robotsoul.voice.outputs import GO2_OUTPUT, SYSTEM_OUTPUT, get_output, register_output
 from robotsoul.robot_config import default_robot_config_path, load_robot_deployment_config, parse_wake_phrases
 from robotsoul.voice.config import VoiceConfig, load_voice_config
 from robotsoul.voice.commands import match_closed_command
 from robotsoul.voice.engine import SherpaVoiceEngine
+from robotsoul.voice.local_tts import prepare_local_tts
 from robotsoul.voice.speech_api import SpeechClient
 from robotsoul.voice.service import VoiceService
 
@@ -75,7 +77,8 @@ def create_voice_service(
     configured_output = _device_id(config.output_device, "ROBOTSOUL_VOICE_OUTPUT_DEVICE")
     if os.name == "posix" and shutil.which("parec") and shutil.which("pacat"):
         capture = PulseAudioCapture(callback, device=None if configured_input is None else str(configured_input))
-        system_backend = PulseAudioOutput()
+        pulse_output = None if configured_output in (None, GO2_OUTPUT) else str(configured_output)
+        system_backend = PulseAudioOutput(device=pulse_output)
         runtime_log("Voice", "Info", f"音频采集后端已选择 PulseAudio source={capture.device or 'default'}")
     else:
         capture = SoundDeviceCapture(callback, device=configured_input)
@@ -83,10 +86,17 @@ def create_voice_service(
         system_backend = SoundDeviceOutput(device)
         runtime_log("Voice", "Info", f"音频采集后端已选择 sounddevice input={configured_input or 'default'}")
     speaker = resolve_playback_output(configured_output, InterruptibleOutput(system_backend))
-    selected = GO2_OUTPUT if configured_output == GO2_OUTPUT else SYSTEM_OUTPUT
+    if configured_output == GO2_OUTPUT:
+        selected = GO2_OUTPUT
+    elif configured_output == "usb-speaker":
+        selected = resolve_pulse_sink("usb-speaker") or "usb-speaker"
+    else:
+        selected = configured_output or SYSTEM_OUTPUT
     runtime_log("Voice", "Info", f"音频播放出口已选择 {selected}")
-    engine = SherpaVoiceEngine(
-        root, wake_phrases, speech=SpeechClient(config.speech), language=config.language,
+    speech, local_tts = prepare_local_tts(
+        config.speech,
+        resource_root=root,
+        script=PROJECT_ROOT / "scripts" / "run_local_tts_server.py",
     )
     aliases: dict[str, str] = {}
     alias_lock = Lock()
@@ -137,21 +147,30 @@ def create_voice_service(
         # (the dashboard does this); generation numbers are not identities.
         return runtime.conversation("voice", "local-microphone", "local")
 
-    service = VoiceService(
-        capture=capture,
-        engine=engine,
-        run_text=run_voice_text,
-        robot_name=robot_config.robot_name,
-        speaker=speaker,
-        follow_up_seconds=config.follow_up_seconds,
-        session_max_seconds=config.session_max_seconds,
-        call_reconnect_grace_seconds=config.call_reconnect_grace_seconds,
-        wake_callback=wake_callback,
-        transcript_callback=transcript_callback,
-        command_matcher=lambda text: match_closed_command(
-            text, runtime.capabilities, wake_phrase=wake_phrases
-        ),
-        cancel_task=cancel_voice_task,
-    )
+    try:
+        engine = SherpaVoiceEngine(
+            root, wake_phrases, speech=SpeechClient(speech), language=config.language,
+        )
+        service = VoiceService(
+            capture=capture,
+            engine=engine,
+            run_text=run_voice_text,
+            robot_name=robot_config.robot_name,
+            speaker=speaker,
+            follow_up_seconds=config.follow_up_seconds,
+            session_max_seconds=config.session_max_seconds,
+            call_reconnect_grace_seconds=config.call_reconnect_grace_seconds,
+            wake_callback=wake_callback,
+            transcript_callback=transcript_callback,
+            command_matcher=lambda text: match_closed_command(
+                text, runtime.capabilities, wake_phrase=wake_phrases
+            ),
+            cancel_task=cancel_voice_task,
+            local_tts=local_tts,
+        )
+    except Exception:
+        if local_tts is not None:
+            local_tts.stop()
+        raise
     service.runtime_conversation = conversation_for_voice
     return service, config

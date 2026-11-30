@@ -1,18 +1,23 @@
 """Go2 speaker transport.
 
-The virtual output is an in-process PCM queue. A long-lived WebRTC audio track,
-negotiated when the adapter connects, pulls 20 ms frames from that queue.
-Stopping or replacing an utterance discards queued frames so the previous
-sentence does not finish. Motion control stays on the DDS bridge; a speaker
-failure does not disconnect it.
+Utterances are uploaded to the robot AudioHub and played by UUID. The WebRTC
+audio track stays negotiated, but this firmware does not play that stream on
+the body speaker. Motion control stays on the DDS bridge; a speaker failure
+does not disconnect it.
 """
 
 from __future__ import annotations
 
+import array
 import asyncio
+import base64
+import hashlib
+import io
+import json
 import os
 import sys
 import time
+import wave
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
@@ -29,6 +34,28 @@ _FRAME_SECONDS = 0.02
 _PLAYBACK_RATE = 48000
 _FRAME_SAMPLES = 960
 _CONNECT_TIMEOUT_SECONDS = 20.0
+_VUI_TOPIC = "rt/api/vui/request"
+_AUDIO_HUB_TOPIC = "rt/api/audiohub/request"
+_VUI_SET_SWITCH = 1001
+_VUI_GET_SWITCH = 1002
+_VUI_SET_VOLUME = 1003
+_VUI_GET_VOLUME = 1004
+_ENTER_MEGAPHONE = 4001
+_EXIT_MEGAPHONE = 4002
+_AUDIO_LIST = 1001
+_AUDIO_PLAY = 1002
+_AUDIO_PAUSE = 1003
+_AUDIO_PLAY_MODE = 1007
+_AUDIO_DELETE = 1009
+_AUDIO_UPLOAD = 2001
+_UPLOAD_CHUNK_CHARS = 4096
+_BODY_RATE = 44100
+_AUDIBLE_VOLUME = 6
+_PREPARE_TIMEOUT_SECONDS = 2.0
+# Go2's audiohub player drops roughly the first 8 s of a new WebRTC audio
+# stream. Silence during that window is already sent by the track; real
+# samples have to wait until the player has caught up.
+_STREAM_WARMUP_SECONDS = 9.0
 
 
 @dataclass(frozen=True)
@@ -45,6 +72,8 @@ class Go2PcmQueue:
         self._items: deque[PcmChunk] = deque()
         self._generation = 0
         self._lock = Lock()
+        self._stream_started: float | None = None
+        self._warmup_noted = False
 
     def submit(self, samples: Sequence[float], sample_rate: int) -> int:
         if sample_rate <= 0:
@@ -82,15 +111,46 @@ class Go2PcmQueue:
             self._generation += 1
             self._items.clear()
 
+    def mark_stream_started(self, at: float | None = None) -> None:
+        with self._lock:
+            if self._stream_started is None:
+                self._stream_started = time.monotonic() if at is None else at
+
+    def wait_until_warm(self, cancel: Event | None = None) -> bool:
+        """Block until the firmware will keep incoming audio. False means cancelled."""
+        with self._lock:
+            started = self._stream_started
+        if started is None:
+            return not (cancel is not None and cancel.is_set())
+        while True:
+            if cancel is not None and cancel.is_set():
+                return False
+            remaining = _STREAM_WARMUP_SECONDS - (time.monotonic() - started)
+            if remaining <= 0:
+                return True
+            with self._lock:
+                note = not self._warmup_noted
+                self._warmup_noted = True
+            if note:
+                runtime_log("Go2", "Info", f"机身喇叭预热 {remaining:.0f}s")
+            time.sleep(min(0.05, remaining))
+
 
 class Go2PcmOutput:
-    """Blocking playback backend. It returns when the track has taken every chunk or the utterance is cancelled."""
+    """Blocking playback backend. The body player uploads a wav; the queue remains for the idle track."""
 
-    def __init__(self, queue: Go2PcmQueue):
+    def __init__(self, queue: Go2PcmQueue, play_body: Any | None = None, pause_body: Any | None = None):
         self.queue = queue
+        self._play_body = play_body
+        self._pause_body = pause_body
 
     def play(self, samples: Sequence[float], sample_rate: int, cancel: Event | None = None) -> None:
         if not samples:
+            return
+        if self._play_body is not None:
+            self._play_body(samples, sample_rate, cancel)
+            return
+        if not self.queue.wait_until_warm(cancel):
             return
         generation = self.queue.submit(samples, sample_rate)
         while self.queue.pending(generation):
@@ -101,6 +161,13 @@ class Go2PcmOutput:
 
     def stop(self) -> None:
         self.queue.clear()
+        pause = self._pause_body
+        if pause is None:
+            return
+        try:
+            pause()
+        except Exception:
+            pass
 
     def close(self) -> None:
         self.stop()
@@ -115,7 +182,7 @@ class Go2Speaker:
         self.ip = ip
         self.aes_key = aes_key
         self.queue = Go2PcmQueue()
-        self.output = InterruptibleOutput(Go2PcmOutput(self.queue))
+        self.output = InterruptibleOutput(Go2PcmOutput(self.queue, self._play_on_body, self._pause_on_body))
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: Thread | None = None
         self._connection: Any | None = None
@@ -135,6 +202,28 @@ class Go2Speaker:
             raise error
         register_output(GO2_OUTPUT, self.output)
         runtime_log("Go2", "Info", f"机身喇叭已登记 ip={self.ip}")
+
+    def _play_on_body(self, samples: Sequence[float], sample_rate: int, cancel: Event | None) -> None:
+        loop = self._loop
+        connection = self._connection
+        if loop is None or connection is None or not loop.is_running():
+            raise RuntimeError("机身喇叭还没有连上")
+        future = asyncio.run_coroutine_threadsafe(
+            _speak_on_body(connection, samples, sample_rate, cancel), loop,
+        )
+        while not future.done():
+            if cancel is not None and cancel.is_set():
+                future.cancel()
+                return
+            time.sleep(0.05)
+        future.result()
+
+    def _pause_on_body(self) -> None:
+        loop = self._loop
+        connection = self._connection
+        if loop is None or connection is None or not loop.is_running():
+            return
+        asyncio.run_coroutine_threadsafe(_pause_body(connection), loop).result(timeout=2)
 
     def close(self) -> None:
         self._closed = True
@@ -206,16 +295,22 @@ class Go2Speaker:
             switch = getattr(getattr(connection, "audio", None), "switchAudioChannel", None)
             if callable(switch):
                 switch(True)
+            await _prepare_playback(connection)
         finally:
             audio_channel.__init__ = original_init
 
     async def _shutdown(self) -> None:
         connection = self._connection
         self._connection = None
-        if connection is not None:
-            disconnect = getattr(connection, "disconnect", None)
-            if callable(disconnect):
-                await disconnect()
+        if connection is None:
+            return
+        try:
+            await asyncio.wait_for(_exit_megaphone(connection), _PREPARE_TIMEOUT_SECONDS)
+        except Exception as exc:
+            runtime_log("Go2", "Warning", f"机身喊话未关闭：{exc}")
+        disconnect = getattr(connection, "disconnect", None)
+        if callable(disconnect):
+            await disconnect()
 
 
 def start_go2_speaker() -> Go2Speaker | None:
@@ -316,6 +411,7 @@ def _pcm_track_type() -> type:
                 raise MediaStreamError
             if self._origin is None:
                 self._origin = time.monotonic()
+                self._queue.mark_stream_started(self._origin)
             else:
                 self._sent += 1
                 delay = self._origin + self._sent * _FRAME_SECONDS - time.monotonic()
@@ -345,9 +441,306 @@ def _playback_samples(chunk: PcmChunk) -> tuple[float, ...]:
 
 
 def _audio_frame(av: Any, np: Any, samples: tuple[float, ...]) -> Any:
-    pcm = np.clip(np.asarray(samples, dtype=np.float32) * 32767.0, -32768, 32767).astype(np.int16)
-    frame = av.AudioFrame.from_ndarray(pcm.reshape(1, _FRAME_SAMPLES), format="s16", layout="mono")
+    # The body speaker plays the 48 kHz stereo Opus stream. A mono frame is
+    # resampled by the encoder, but the robot's own audio path is stereo.
+    interleaved = np.asarray(_interleaved_s16(samples), dtype=np.int16)
+    frame = av.AudioFrame.from_ndarray(
+        interleaved.reshape(1, _FRAME_SAMPLES * 2), format="s16", layout="stereo",
+    )
     frame.sample_rate = _PLAYBACK_RATE
     frame.time_base = Fraction(1, _PLAYBACK_RATE)
     return frame
+
+
+def _interleaved_s16(samples: tuple[float, ...]) -> tuple[int, ...]:
+    """Duplicate each sample onto the left and right channels."""
+    output: list[int] = []
+    for value in samples:
+        sample = int(round(float(value) * 32767.0))
+        if sample > 32767:
+            sample = 32767
+        elif sample < -32768:
+            sample = -32768
+        output.append(sample)
+        output.append(sample)
+    return tuple(output)
+
+
+def volume_to_apply(current: int | None) -> int | None:
+    """Return a volume to set when the body speaker is muted."""
+    if current is None or current < 1:
+        return _AUDIBLE_VOLUME
+    return None
+
+
+def vui_value(response: Any, key: str) -> int | None:
+    try:
+        if int(response["data"]["header"]["status"]["code"]) != 0:
+            return None
+        payload = response["data"]["data"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        value = int(payload[key])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return value
+
+
+def volume_level(response: Any) -> int | None:
+    value = vui_value(response, "volume")
+    if value is None or not 0 <= value <= 10:
+        return None
+    return value
+
+
+def switch_enabled(response: Any) -> int | None:
+    value = vui_value(response, "enable")
+    if value not in (0, 1):
+        return None
+    return value
+
+
+def status_code(response: Any) -> int | None:
+    try:
+        return int(response["data"]["header"]["status"]["code"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def audio_direction(peer: Any) -> str:
+    if peer is None or not callable(getattr(peer, "getTransceivers", None)):
+        return "未知"
+    parts = []
+    for transceiver in peer.getTransceivers():
+        if getattr(transceiver, "kind", None) != "audio":
+            continue
+        parts.append(
+            f"{getattr(transceiver, 'direction', '?')}/{getattr(transceiver, 'currentDirection', '?')}"
+        )
+    return ",".join(parts) or "无音频轨"
+
+
+def _publisher(connection: Any) -> Any:
+    publish = getattr(getattr(getattr(connection, "datachannel", None), "pub_sub", None), "publish_request_new", None)
+    if not callable(publish):
+        raise RuntimeError("Go2 data channel is not ready")
+    return publish
+
+
+async def _request(publish: Any, topic: str, api_id: int, parameter: Any | None = None) -> Any:
+    options: dict[str, Any] = {"api_id": api_id}
+    if parameter is not None:
+        options["parameter"] = parameter
+    return await asyncio.wait_for(publish(topic, options), _PREPARE_TIMEOUT_SECONDS)
+
+
+async def _prepare_playback(connection: Any) -> None:
+    """Unmute the body speaker and route the WebRTC track to it."""
+    try:
+        publish = _publisher(connection)
+    except Exception as exc:
+        runtime_log("Go2", "Warning", f"机身喇叭通路未打开：{exc}")
+        return
+    current: int | None = None
+    try:
+        current = volume_level(await _request(publish, _VUI_TOPIC, _VUI_GET_VOLUME))
+    except Exception as exc:
+        runtime_log("Go2", "Warning", f"机身音量读取失败：{exc}")
+    target = volume_to_apply(current)
+    if target is None:
+        runtime_log("Go2", "Info", f"机身音量 {current}/10")
+    else:
+        try:
+            response = await _request(publish, _VUI_TOPIC, _VUI_SET_VOLUME, {"volume": target})
+            code = status_code(response)
+            shown = "未知" if current is None else str(current)
+            if code == 0:
+                runtime_log("Go2", "Info", f"机身音量 {shown} → {target}/10")
+            else:
+                runtime_log("Go2", "Warning", f"机身音量未调整：code={code}")
+        except Exception as exc:
+            runtime_log("Go2", "Warning", f"机身音量未调整：{exc}")
+    enabled: int | None = None
+    switch_read = False
+    try:
+        enabled = switch_enabled(await _request(publish, _VUI_TOPIC, _VUI_GET_SWITCH))
+        switch_read = True
+    except Exception as exc:
+        runtime_log("Go2", "Warning", f"语音开关读取失败：{exc}")
+    if enabled == 0:
+        try:
+            response = await _request(publish, _VUI_TOPIC, _VUI_SET_SWITCH, {"enable": 1})
+            if status_code(response) == 0:
+                runtime_log("Go2", "Info", "语音开关为关，已打开")
+            else:
+                runtime_log("Go2", "Warning", f"语音开关未打开：code={status_code(response)}")
+        except Exception as exc:
+            runtime_log("Go2", "Warning", f"语音开关未打开：{exc}")
+    elif enabled == 1:
+        runtime_log("Go2", "Info", "语音开关为开")
+    elif switch_read:
+        runtime_log("Go2", "Warning", "语音开关应答无法解析")
+    try:
+        await _exit_megaphone(connection)
+    except Exception as exc:
+        runtime_log("Go2", "Warning", f"机身喊话未关闭：{exc}")
+    runtime_log("Go2", "Info", f"音频方向 {audio_direction(getattr(connection, 'pc', None))}")
+
+
+async def _exit_megaphone(connection: Any) -> None:
+    publish = _publisher(connection)
+    response = await _request(publish, _AUDIO_HUB_TOPIC, _EXIT_MEGAPHONE, {})
+    if status_code(response) == 0:
+        runtime_log("Go2", "Info", "已关闭机身喊话")
+    else:
+        runtime_log("Go2", "Warning", f"机身喊话未关闭：code={status_code(response)}")
+
+
+def body_wav(samples: Sequence[float], sample_rate: int) -> bytes:
+    """44100 Hz mono PCM, the rate the AudioHub uploader uses."""
+    if sample_rate <= 0:
+        raise ValueError("audio sample rate must be positive")
+    converted = _resample(tuple(float(value) for value in samples), sample_rate, _BODY_RATE)
+    pcm = array.array("h", (
+        max(-32768, min(32767, int(round(value * 32767.0)))) for value in converted
+    ))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(_BODY_RATE)
+        handle.writeframes(pcm.tobytes())
+    return buffer.getvalue()
+
+
+def upload_parameters(wav: bytes, name: str, now_ms: int | None = None) -> list[dict[str, Any]]:
+    encoded = base64.b64encode(wav).decode("ascii")
+    chunks = [encoded[index:index + _UPLOAD_CHUNK_CHARS] for index in range(0, len(encoded), _UPLOAD_CHUNK_CHARS)]
+    if not chunks:
+        chunks = [""]
+    stamp = int(time.time() * 1000) if now_ms is None else now_ms
+    digest = hashlib.md5(wav).hexdigest()
+    total = len(chunks)
+    return [
+        {
+            "file_name": name,
+            "file_type": "wav",
+            "file_size": len(wav),
+            "current_block_index": index,
+            "total_block_number": total,
+            "block_content": chunk,
+            "current_block_size": len(chunk),
+            "file_md5": digest,
+            "create_time": stamp,
+        }
+        for index, chunk in enumerate(chunks, 1)
+    ]
+
+
+def _audio_names(response: Any) -> str:
+    try:
+        payload = response["data"]["data"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        items = payload.get("audio_list") or []
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, AttributeError):
+        return ""
+    names = []
+    for item in items:
+        if isinstance(item, dict):
+            custom = item.get("CUSTOM_NAME", item.get("custom_name"))
+            if custom:
+                names.append(str(custom))
+    return ",".join(names[:8])
+
+
+def audio_identity(response: Any, name: str) -> str | None:
+    try:
+        payload = response["data"]["data"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        items = payload.get("audio_list") or []
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, AttributeError):
+        return None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        custom = item.get("CUSTOM_NAME", item.get("custom_name"))
+        unique = item.get("UNIQUE_ID", item.get("unique_id"))
+        if custom == name and unique:
+            return str(unique)
+    return None
+
+
+def _clip_name() -> str:
+    return f"ors{int(time.time() * 1000) % 1000000:06d}"
+
+
+async def _pause_body(connection: Any) -> None:
+    try:
+        await _request(_publisher(connection), _AUDIO_HUB_TOPIC, _AUDIO_PAUSE, {})
+    except Exception as exc:
+        runtime_log("Go2", "Warning", f"机身播放未暂停：{exc}")
+
+
+async def _speak_on_body(
+    connection: Any, samples: Sequence[float], sample_rate: int, cancel: Event | None,
+) -> None:
+    await play_body_audio(_publisher(connection), samples, sample_rate, cancel)
+
+
+async def play_body_audio(
+    publish: Any,
+    samples: Sequence[float],
+    sample_rate: int,
+    cancel: Event | None,
+    *,
+    pause: float = 0.1,
+    hold: float | None = None,
+    name: str | None = None,
+) -> None:
+    """Upload one wav and play it once on the body speaker."""
+    wav = body_wav(samples, sample_rate)
+    clip = name or _clip_name()
+    blocks = upload_parameters(wav, clip)
+    for block in blocks:
+        if cancel is not None and cancel.is_set():
+            return
+        response = await _request(publish, _AUDIO_HUB_TOPIC, _AUDIO_UPLOAD, block)
+        if status_code(response) != 0:
+            raise RuntimeError(f"音频上传失败 code={status_code(response)}")
+        if pause:
+            await asyncio.sleep(pause)
+    found = None
+    listing: Any = None
+    for _attempt in range(5):
+        listing = await _request(publish, _AUDIO_HUB_TOPIC, _AUDIO_LIST, {})
+        found = audio_identity(listing, clip)
+        if found:
+            break
+        await asyncio.sleep(0.2)
+    if not found:
+        raise RuntimeError(f"机身没有收下这段音频 names={_audio_names(listing)}")
+    mode = await _request(publish, _AUDIO_HUB_TOPIC, _AUDIO_PLAY_MODE, {"play_mode": "no_cycle"})
+    if status_code(mode) != 0:
+        raise RuntimeError(f"播放模式未设置 code={status_code(mode)}")
+    started = await _request(publish, _AUDIO_HUB_TOPIC, _AUDIO_PLAY, {"unique_id": found})
+    if status_code(started) != 0:
+        raise RuntimeError(f"机身播放失败 code={status_code(started)}")
+    runtime_log("Go2", "Info", "机身开始播放")
+    duration = (len(samples) / sample_rate) + 1.0 if hold is None else hold
+    deadline = time.monotonic() + max(0.0, duration)
+    while time.monotonic() < deadline:
+        if cancel is not None and cancel.is_set():
+            await _request(publish, _AUDIO_HUB_TOPIC, _AUDIO_PAUSE, {})
+            break
+        await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    try:
+        deleted = await _request(publish, _AUDIO_HUB_TOPIC, _AUDIO_DELETE, {"unique_id": found})
+        if status_code(deleted) != 0:
+            runtime_log("Go2", "Warning", f"机身音频未删除 code={status_code(deleted)}")
+    except Exception as exc:
+        runtime_log("Go2", "Warning", f"机身音频未删除：{exc}")
 

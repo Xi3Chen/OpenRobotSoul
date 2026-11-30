@@ -14,7 +14,8 @@ from math import hypot, isfinite, pi
 
 NATIVE_MOVE_MS = 2000
 MOVE_RESEND_MS = 500
-TURN_SPEED_RAD_S = 0.8
+# Match sport.move / sport.move_distance schema max |vyaw| = 4.0.
+TURN_SPEED_RAD_S = 4.0
 TURN_TOLERANCE_RAD = 0.08
 BACK_UP_SPEED_MPS = 0.5
 STRAFE_SPEED_MPS = 0.3

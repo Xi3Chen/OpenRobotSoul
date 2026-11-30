@@ -32,10 +32,192 @@ def resolve_pulse_source(device: str | None) -> str | None:
     return _pulse_usb_source()
 
 
-def _pulse_usb_source() -> str | None:
+def resolve_pulse_sink(device: str | None) -> str | None:
+    """Map a voice device id to a PulseAudio sink name."""
+    if device in (None, "", "default"):
+        return os.environ.get("ROBOTSOUL_VOICE_PULSE_SINK") or None
+    if device != "usb-speaker":
+        return device
+    return _pulse_usb_sink()
+
+
+def _pulse_usb_sink() -> str | None:
+    """Return the first USB playback sink, such as a USB2.0 Audio adapter."""
     pactl = shutil.which("pactl")
     if pactl is None:
         return None
+    completed = _pulse_run(pactl, "list", "sinks", "short")
+    if completed is None or completed.returncode != 0:
+        return None
+    for line in completed.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[1].strip()
+        if name and "usb" in name.lower():
+            return name
+    return None
+
+
+def _is_preferred_wireless_mic(name: str) -> bool:
+    """Prefer DJI Wireless Mic RX (and similar USB wireless receivers) over other USB mics."""
+    lowered = name.lower().replace(" ", "_")
+    return "wireless_mic" in lowered or "dji" in lowered
+
+
+def _pulse_run(pactl: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            [pactl, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _pulse_source_records(pactl: str) -> list[dict[str, str]]:
+    """Parse ``pactl list sources`` into name/property records (skips monitors)."""
+    completed = _pulse_run(pactl, "list", "sources")
+    if completed is None or completed.returncode != 0:
+        return []
+    records: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw in completed.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("Source #"):
+            if current and current.get("name") and not current["name"].endswith(".monitor"):
+                records.append(current)
+            current = {}
+            continue
+        if current is None:
+            continue
+        if line.startswith("Name:"):
+            current["name"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Description:"):
+            current["description"] = line.split(":", 1)[1].strip()
+        elif " = " in line:
+            key, value = line.split(" = ", 1)
+            current[key.strip()] = value.strip().strip('"')
+    if current and current.get("name") and not current["name"].endswith(".monitor"):
+        records.append(current)
+    return records
+
+
+def _pulse_source_is_usb_mic(record: dict[str, str]) -> bool:
+    blob = " ".join(
+        (
+            record.get("name", ""),
+            record.get("description", ""),
+            record.get("device.bus", ""),
+            record.get("device.product.name", ""),
+            record.get("alsa.card_name", ""),
+            record.get("udev.id", ""),
+            record.get("device.icon_name", ""),
+        )
+    ).lower()
+    if record.get("name", "").endswith(".monitor"):
+        return False
+    return (
+        "usb" in blob
+        or "wireless_mic" in blob.replace(" ", "_")
+        or "dji" in blob
+        or record.get("device.bus", "").lower() == "usb"
+    )
+
+
+def _pulse_card_input_profiles(card_text: str) -> tuple[str, str, list[str]]:
+    """Return ``(card_name, active_profile, input_profiles)`` from one card block."""
+    card_name = ""
+    active = ""
+    profiles: list[str] = []
+    in_profiles = False
+    for raw in card_text.splitlines():
+        line = raw.strip()
+        if line.startswith("Name:"):
+            card_name = line.split(":", 1)[1].strip()
+        elif line.startswith("Profiles:"):
+            in_profiles = True
+        elif line.startswith("Active Profile:"):
+            in_profiles = False
+            active = line.split(":", 1)[1].strip()
+        elif line.startswith("Ports:"):
+            in_profiles = False
+        elif in_profiles and line.startswith("input:"):
+            # e.g. input:analog-stereo: Analog Stereo Input (...)
+            parts = line.split(":", 2)
+            if len(parts) >= 2:
+                profiles.append(f"input:{parts[1]}")
+    return card_name, active, profiles
+
+
+def _ensure_pulse_usb_card_profile(pactl: str) -> None:
+    """Activate an input profile on a DJI/USB card when udev left it silent."""
+    completed = _pulse_run(pactl, "list", "cards")
+    if completed is None or completed.returncode != 0 or not completed.stdout.strip():
+        return
+    blocks = completed.stdout.split("Card #")
+    for block in blocks[1:]:
+        card_name, active, profiles = _pulse_card_input_profiles(block)
+        marker = " ".join((card_name, block[:400]))
+        if not card_name or not _is_preferred_wireless_mic(marker):
+            continue
+        if active not in ("", "off") and active.startswith("input:"):
+            continue
+        for profile in profiles:
+            result = _pulse_run(pactl, "set-card-profile", card_name, profile)
+            if result is not None and result.returncode == 0:
+                break
+
+
+def _pulse_usb_source() -> str | None:
+    """Return the best available USB input source, preferring a DJI wireless mic RX.
+
+    On Jetson, a freshly plugged DJI RX may appear as ``alsa_input.N.analog-stereo``
+    (no ``usb`` substring in the source name). Match by bus/product/description too.
+    """
+    pactl = shutil.which("pactl")
+    if pactl is None:
+        return None
+    _ensure_pulse_usb_card_profile(pactl)
+    records = _pulse_source_records(pactl)
+    usb_sources = [record["name"] for record in records if _pulse_source_is_usb_mic(record)]
+    for record in records:
+        name = record.get("name", "")
+        if name in usb_sources and _is_preferred_wireless_mic(
+            " ".join((name, record.get("description", ""), record.get("device.product.name", ""), record.get("udev.id", "")))
+        ):
+            return name
+    if usb_sources:
+        return usb_sources[0]
+    # Fall back to the short listing used by older Pulse builds / tests.
+    completed = _pulse_run(pactl, "list", "sources", "short")
+    if completed is None or completed.returncode != 0:
+        return None
+    short_sources: list[str] = []
+    for line in completed.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[1].strip()
+        lowered = name.lower()
+        if not name or name.endswith(".monitor"):
+            continue
+        if "usb" in lowered or _is_preferred_wireless_mic(name):
+            short_sources.append(name)
+    for name in short_sources:
+        if _is_preferred_wireless_mic(name):
+            return name
+    return short_sources[0] if short_sources else None
+
+
+def _pulse_source_exists(name: str) -> bool:
+    """True when PulseAudio currently exposes the named source."""
+    pactl = shutil.which("pactl")
+    if pactl is None or not name:
+        return False
     try:
         completed = subprocess.run(
             [pactl, "list", "sources", "short"],
@@ -45,23 +227,14 @@ def _pulse_usb_source() -> str | None:
             timeout=3,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None
+        return False
     if completed.returncode != 0:
-        return None
-    usb_sources: list[str] = []
+        return False
     for line in completed.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) < 2:
-            continue
-        name = parts[1].strip()
-        lowered = name.lower()
-        if not name or name.endswith(".monitor") or "usb" not in lowered:
-            continue
-        usb_sources.append(name)
-    for name in usb_sources:
-        if "wireless_mic" in name.lower():
-            return name
-    return usb_sources[0] if usb_sources else None
+        if len(parts) >= 2 and parts[1].strip() == name:
+            return True
+    return False
 
 
 def _resolve_device(sd: Any, device: Any, direction: str) -> Any:
@@ -72,12 +245,16 @@ def _resolve_device(sd: Any, device: Any, direction: str) -> Any:
     if direction != expected_direction:
         raise VoiceAudioError(f"{device} cannot be used as an audio {direction} device")
     try:
+        usb_indexes: list[int] = []
         for index, info in enumerate(sd.query_devices()):
-            if "usb" in str(info.get("name", "")).lower() and int(info.get(channel_key, 0)) > 0:
-                return index
+            name = str(info.get("name", ""))
+            if "usb" in name.lower() and int(info.get(channel_key, 0)) > 0:
+                if device == "usb-microphone" and _is_preferred_wireless_mic(name):
+                    return index
+                usb_indexes.append(index)
+        return usb_indexes[0] if usb_indexes else None
     except Exception as exc:
         raise VoiceAudioError(f"Unable to enumerate USB {direction} devices: {exc}") from exc
-    return None
 
 
 class SoundDeviceCapture:
@@ -178,12 +355,19 @@ class SoundDeviceOutput:
 
 
 class PulseAudioCapture:
-    """Linux PulseAudio capture adapter used on phones without PortAudio."""
+    """Linux PulseAudio capture adapter used on phones without PortAudio.
+
+    ``device`` may be a stable alias such as ``usb-microphone`` (resolved fresh on
+    every open so a replugged DJI RX is rediscovered) or a concrete Pulse source
+    name. The last successfully opened source is exposed on ``device`` for status.
+    """
 
     def __init__(self, callback: Callable[[Sequence[float], int], None], device: str | None = None,
                  sample_rate: int = 48000, block_duration: float = 0.1):
         self.callback = callback
-        self.device = device if device is not None else os.environ.get("ROBOTSOUL_VOICE_PULSE_SOURCE")
+        requested = device if device is not None else os.environ.get("ROBOTSOUL_VOICE_PULSE_SOURCE")
+        self._requested_device = requested
+        self.device = requested
         self.sample_rate = sample_rate
         self.block_bytes = max(2, int(sample_rate * block_duration) * 2)
         self._process: subprocess.Popen[bytes] | None = None
@@ -194,17 +378,36 @@ class PulseAudioCapture:
         self.callback = callback
 
     def probe(self) -> bool:
-        return shutil.which("parec") is not None and shutil.which("pactl") is not None
+        if shutil.which("parec") is None or shutil.which("pactl") is None:
+            return False
+        # A dead parec means the source went away; report unavailable so the
+        # arbiter closes and the next successful probe reopens on a fresh source.
+        if self._process is not None and self._process.poll() is not None:
+            return False
+        requested = self._requested_device
+        if requested == "usb-microphone":
+            return _pulse_usb_source() is not None
+        if requested in (None, "", "default"):
+            return True
+        # Concrete source names must still be present after unplug/replug.
+        return _pulse_source_exists(str(requested))
 
     def open(self) -> None:
         if self._process is not None:
-            return
-        if not self.probe():
+            if self._process.poll() is None:
+                return
+            self.close()
+        if shutil.which("parec") is None or shutil.which("pactl") is None:
             raise VoiceAudioError("parec and pactl are required for PulseAudio capture")
-        source = resolve_pulse_source(self.device)
-        if self.device == "usb-microphone" and not source:
+        source = resolve_pulse_source(self._requested_device)
+        if self._requested_device == "usb-microphone" and not source:
             raise VoiceAudioError("No USB microphone is available")
-        self.device = source
+        if (
+            self._requested_device not in (None, "", "default", "usb-microphone")
+            and source
+            and not _pulse_source_exists(source)
+        ):
+            raise VoiceAudioError(f"PulseAudio source is unavailable: {source}")
         command = ["parec", "--raw", "--format=s16le", f"--rate={self.sample_rate}", "--channels=1"]
         if source:
             command.append(f"--device={source}")
@@ -212,6 +415,7 @@ class PulseAudioCapture:
             self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError as exc:
             raise VoiceAudioError(f"Unable to open PulseAudio input: {exc}") from exc
+        self.device = source or self._requested_device
         self._stop.clear()
         self._thread = Thread(target=self._read, name="pulseaudio-capture", daemon=True)
         self._thread.start()
@@ -241,6 +445,8 @@ class PulseAudioCapture:
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=1)
+        # Keep the stable alias so the next open() re-resolves a replugged RX.
+        self.device = self._requested_device
 
 
 class PulseAudioOutput:
@@ -255,15 +461,27 @@ class PulseAudioOutput:
     supports_streaming = True
 
     def __init__(self, device: str | None = None):
+        self._requested_device = device
         self.device = device or os.environ.get("ROBOTSOUL_VOICE_PULSE_SINK")
         self._process: subprocess.Popen[bytes] | None = None
         self._sample_rate: int | None = None
         self._lock = Lock()
 
+    def _sink(self) -> str | None:
+        requested = self._requested_device
+        if requested in (None, "", "default"):
+            return os.environ.get("ROBOTSOUL_VOICE_PULSE_SINK") or None
+        sink = resolve_pulse_sink(requested)
+        if requested == "usb-speaker" and not sink:
+            raise VoiceAudioError("No USB speaker is available")
+        self.device = sink
+        return sink
+
     def _command(self, sample_rate: int) -> list[str]:
         command = ["pacat", "--raw", "--format=s16le", f"--rate={sample_rate}", "--channels=1"]
-        if self.device:
-            command.append(f"--device={self.device}")
+        sink = self._sink()
+        if sink:
+            command.append(f"--device={sink}")
         return command
 
     @staticmethod

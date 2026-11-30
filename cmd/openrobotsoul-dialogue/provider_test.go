@@ -27,7 +27,7 @@ func TestConfiguredHTTPProviderUsesNonStreamingToolsFreeRequest(t *testing.T) {
 	}))
 	defer server.Close()
 	path := filepath.Join(t.TempDir(), "llm.json")
-	data, _ := json.Marshal(llmSettings{Provider: "openai-compatible", BaseURL: server.URL + "/v1", Model: "fixture-model", TimeoutSeconds: 5, APIKey: "fixture-key"})
+	data, _ := json.Marshal(llmSettings{Provider: "openai-compatible", BaseURL: server.URL + "/v1", Model: "fixture-model", TimeoutSeconds: 5, APIKey: "fixture-key", ThinkingLevel: "off"})
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestConfiguredHTTPProviderUsesNonStreamingToolsFreeRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if options.APIMethod != defaultAPIMethod || options.ContextWindow != defaultContextWindow || options.ThinkingLevel != defaultThinkingLevel {
+	if options.APIMethod != defaultAPIMethod || options.ContextWindow != defaultContextWindow || options.ThinkingLevel != "off" {
 		t.Fatalf("unexpected dialogue options: %+v", options)
 	}
 	g := testGateway(t, inner)

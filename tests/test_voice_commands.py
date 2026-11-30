@@ -181,7 +181,7 @@ class ClosedCommandTests(unittest.TestCase):
             ),
             "sport.move_distance": CapabilitySpec(
                 "sport.move_distance",
-                {"vx": speed, "vy": lateral, "vyaw": yaw, "distance_m": ParameterSpec("number", 0.2, 8)},
+                {"vx": speed, "vy": lateral, "vyaw": yaw, "distance_m": ParameterSpec("number", 0.2, 20)},
             ),
         }
 

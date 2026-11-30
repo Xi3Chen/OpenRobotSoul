@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from datetime import datetime
 from math import isfinite
 import os
 from queue import Empty, Full, Queue
@@ -21,6 +22,7 @@ from robotsoul.voice.core import (
     RuntimeTextExecutor,
 )
 from robotsoul.voice.engine import VoiceEngineError, WakeDetection
+from robotsoul.voice.greeting import greeting_for_local_time
 from robotsoul.voice.monitor import AudioLevelMonitor
 from robotsoul.voice.reply_speech import ReplySpeechPipeline
 from robotsoul.voice.speech_api import SpeechApiError
@@ -186,6 +188,7 @@ class VoiceService:
         transcript_callback: Callable[[str], None] | None = None,
         command_matcher: Callable[[str], Any] | None = None,
         cancel_task: Callable[[str], Any] | None = None,
+        local_tts: Any | None = None,
     ) -> None:
         self.capture = capture
         self.engine = engine
@@ -271,6 +274,7 @@ class VoiceService:
         # than paying a longer silence wait on every utterance.
         self._merge_grace = _env_float("ROBOTSOUL_VOICE_MERGE_GRACE_SECONDS", 0.8)
         self._merge_max_merges = _env_int("ROBOTSOUL_VOICE_MERGE_MAX_SEGMENTS", 3)
+        self.local_tts = local_tts
         if hasattr(self.capture, "set_callback"):
             self.capture.set_callback(self._on_local_audio)
 
@@ -285,9 +289,13 @@ class VoiceService:
                 self._load_engine()
                 self._open_local_stream()
                 self._start_reply_cache()
-                self._note("Info", self._capture_status("本地麦克风已打开"))
-                self.arbiter.refresh_local()
-                self._reset_retry()
+                state = self.arbiter.refresh_local()
+                if state == CaptureState.PASSIVE:
+                    self._note("Info", self._capture_status("本地麦克风已打开"))
+                    self._reset_retry()
+                else:
+                    # probe raced with unplug, or open failed inside the arbiter.
+                    self._schedule_retry()
             else:
                 self._schedule_retry()
         except Exception as exc:
@@ -338,6 +346,7 @@ class VoiceService:
             with self._engine_lock:
                 self.engine.close()
                 self._engine_loaded = False
+            self._stop_local_tts()
         if self.speaker is not None:
             self._reply_pipeline = None
             try:
@@ -345,6 +354,38 @@ class VoiceService:
             except Exception:
                 pass
         self._note("Info", "语音服务停止")
+
+    def announce_ready(self, *, now: datetime | None = None) -> None:
+        """Queue the time-of-day greeting once startup has finished."""
+        phrase = greeting_for_local_time(now or datetime.now().astimezone())
+        try:
+            self._reply_queue.put_nowait(lambda: self._play_notice(phrase))
+        except Full:
+            self._note("Warning", "就绪问候未播放：回复队列已满")
+
+    def _play_notice(self, phrase: str) -> None:
+        self._note("Info", f"就绪问候：{phrase}")
+        if self.speaker is None:
+            self._note("Warning", "就绪问候未播放：没有喇叭")
+            return
+        try:
+            audio = self.engine.synthesize_speech(phrase)
+            self.speaker.play(audio.samples, audio.sample_rate)
+        except Exception as exc:  # noqa: BLE001 - a greeting must not stop the service
+            self._note("Warning", f"就绪问候未播放：{exc}")
+            return
+        self._clear_audio(clear_sink=False)
+        self._note("Info", f"已播报：{phrase}")
+
+    def _stop_local_tts(self) -> None:
+        supervisor = self.local_tts
+        self.local_tts = None
+        if supervisor is None:
+            return
+        try:
+            supervisor.stop()
+        except Exception:
+            pass
 
     def refresh_device(self) -> CaptureState:
         if not self._available or self.arbiter.state in {

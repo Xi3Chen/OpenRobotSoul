@@ -170,7 +170,7 @@ def _match_normalized_phrase(
                 "vx": _clamp(speed, (low, high)),
                 "vy": 0.0,
                 "vyaw": 0.0,
-                "distance_m": _clamp(amount, _limit(capability, "distance_m", 0.2, 8.0)),
+                "distance_m": _clamp(amount, _limit(capability, "distance_m", 0.2, 20.0)),
             },
             "闭集：按距离移动",
         )
