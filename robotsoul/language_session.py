@@ -105,6 +105,9 @@ class LanguageSession:
         self._resident_paths: tuple[Path, Path] | None = None
         self._config_fingerprint: str = ""
         self._stderr: deque[str] = deque(maxlen=20)
+        self._speech_token = 0
+        self._on_sentence: Callable[[str], None] | None = None
+        self._on_abort: Callable[[], None] | None = None
         if process.stderr is not None:
             Thread(target=self._drain_stderr, daemon=True).start()
 
@@ -183,17 +186,27 @@ class LanguageSession:
                     self._process.stdin.flush()
                 except OSError as exc:
                     raise LanguageGatewayError(f"无法向语言进程发送请求：{exc}") from exc
-                line = self._read_stdout()
-                if not line:
-                    detail = " ".join(self._stderr).strip()
-                    raise LanguageGatewayError(detail or "语言进程在响应前退出")
-                try:
-                    body = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise LanguageGatewayError("语言进程返回了无法解析的响应") from exc
-                if not isinstance(body, dict) or body.get("id") != request_id:
-                    raise LanguageGatewayError("语言进程返回了不匹配的响应")
-                return body
+                with self._state_lock:
+                    speech_token = self._speech_token
+                while True:
+                    line = self._read_stdout()
+                    if not line:
+                        detail = " ".join(self._stderr).strip()
+                        raise LanguageGatewayError(detail or "语言进程在响应前退出")
+                    try:
+                        body = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise LanguageGatewayError("语言进程返回了无法解析的响应") from exc
+                    if not isinstance(body, dict) or body.get("id") != request_id:
+                        raise LanguageGatewayError("语言进程返回了不匹配的响应")
+                    event = body.get("event")
+                    if event == "speech":
+                        self._deliver_speech(speech_token, body.get("text"))
+                        continue
+                    if event == "speech_abort":
+                        self._deliver_abort(speech_token)
+                        continue
+                    return body
             except (LanguageGatewayError, OSError, ValueError):
                 self._restart_requested = True
                 raise
@@ -226,6 +239,46 @@ class LanguageSession:
             self.protocol_version = replacement.protocol_version
             self._config_fingerprint = replacement._config_fingerprint
             self._restart_requested = False
+
+    def set_speech_handlers(
+        self,
+        on_sentence: Callable[[str], None] | None,
+        on_abort: Callable[[], None] | None = None,
+    ) -> None:
+        """Receive reply sentences while a decision is still running."""
+        with self._state_lock:
+            self._on_sentence = on_sentence
+            self._on_abort = on_abort
+
+    def invalidate_speech(self) -> None:
+        """Drop sentence events that belong to a request already replaced."""
+        with self._state_lock:
+            self._speech_token += 1
+
+    def _deliver_speech(self, token: int, text: object) -> None:
+        with self._state_lock:
+            if token != self._speech_token:
+                return
+            handler = self._on_sentence
+        if handler is None or not isinstance(text, str) or not text.strip():
+            return
+        try:
+            handler(text)
+        except Exception:
+            # A speech callback must not tear down the dialogue process.
+            return
+
+    def _deliver_abort(self, token: int) -> None:
+        with self._state_lock:
+            if token != self._speech_token:
+                return
+            handler = self._on_abort
+        if handler is None:
+            return
+        try:
+            handler()
+        except Exception:
+            return
 
     def interrupt(self, task_id: str) -> None:
         # This lock is separate from the blocking protocol request lock.

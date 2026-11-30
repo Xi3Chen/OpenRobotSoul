@@ -196,18 +196,21 @@ func TestGatewayRuntimeNotesReviewAndClear(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
-	if len(g.store.GetHistory(key)) != 4 {
-		t.Fatal("runtime event was duplicated")
+	if containsMessage(g.store.GetHistory(key), "actual command result") || g.store.GetSummary(key) == "" {
+		t.Fatal("action result stayed raw until the next task")
+	}
+	if calls := p.snapshotCalls(); len(calls) < 2 || !containsMessage(calls[1], "actual command result") {
+		t.Fatal("compaction did not receive the action result")
 	}
 	r := callGateway(t, g, map[string]any{"id": "runtime", "type": "resume", "session_key": key, "text": "action finished"})
 	if r["kind"] != "complete" {
 		t.Fatal(r)
 	}
 	calls := p.snapshotCalls()
-	if !containsMessage(calls[1], "actual command result") {
-		t.Fatal("feedback absent from next context")
+	if !containsMessage(calls[2], "summary of exactly a") || containsMessage(calls[2], "actual command result") {
+		t.Fatal("next task compacted or reread the raw action result")
 	}
-	last := calls[1][len(calls[1])-1].Content
+	last := calls[2][len(calls[2])-1].Content
 	if !strings.Contains(last, `"source":"runtime"`) {
 		t.Fatalf("resume became human text: %s", last)
 	}
@@ -316,7 +319,34 @@ func TestCancellationDuringModelCallDiscardsPartialTurn(t *testing.T) {
 	}
 }
 
-func TestGateway256RuntimeNotesCompactInBatchesAndKeepNewestTail(t *testing.T) {
+func TestNoteCompactsRecentTurnsBeforeNextCommand(t *testing.T) {
+	p := &recordingProvider{}
+	g := testGateway(t, p)
+	key := session.BuildOpaqueSessionKey("voice/lie-down/operator")
+	appendTurn(t, g.store, key, "stand")
+	appendTurn(t, g.store, key, "walk")
+	r := callGateway(t, g, map[string]any{"id": "result", "type": "note", "session_key": key, "event_id": "lie-down-result", "text": "已经趴下", "user_text": "趴下去"})
+	if r["recorded"] != true {
+		t.Fatal(r)
+	}
+	if containsMessage(g.store.GetHistory(key), "趴下去") || containsMessage(g.store.GetHistory(key), "stand user") || g.store.GetSummary(key) == "" {
+		t.Fatal("completed turns were left for the next command to compact")
+	}
+	before := len(p.snapshotCalls())
+	r = callGateway(t, g, map[string]any{"id": "next", "type": "decide", "session_key": key, "text": "再站起来"})
+	if r["kind"] != "complete" || r["error_code"] != nil {
+		t.Fatal(r)
+	}
+	calls := p.snapshotCalls()
+	if len(calls) != before+1 || strings.HasPrefix(calls[len(calls)-1][0].Content, "Summarize the supplied completed dialogue turns") {
+		t.Fatal("next command triggered compaction")
+	}
+	if !containsMessage(calls[len(calls)-1], "summary of exactly a") {
+		t.Fatal("next command lost the compacted action context")
+	}
+}
+
+func TestActionResultCompactsBacklogBeforeNextDecision(t *testing.T) {
 	p := &recordingProvider{started: make(chan struct{}), release: make(chan struct{})}
 	g := testGateway(t, p)
 	g.timeout = 20 * time.Second
@@ -332,24 +362,45 @@ func TestGateway256RuntimeNotesCompactInBatchesAndKeepNewestTail(t *testing.T) {
 			})
 		}
 		text, _ := json.Marshal(map[string]any{"skill": "flashlight", "status": "completed", "feedback": feedback, "marker": fmt.Sprintf("new-tail-%03d", step)})
-		r := callGateway(t, g, map[string]any{"id": fmt.Sprintf("note-request-%03d", step), "type": "note", "session_key": key,
-			"event_id": fmt.Sprintf("timeline-step-%03d", step), "text": string(text)})
-		if r["recorded"] != true {
-			t.Fatalf("note %d was not durably acknowledged: %+v", step, r)
+		if err := g.store.Note(key, fmt.Sprintf("timeline-step-%03d", step), string(text), ""); err != nil {
+			t.Fatal(err)
 		}
-	}
-	select {
-	case <-p.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("note threshold did not start background summary")
 	}
 	if tokens := stateTokens(g.store.snapshot(key)); tokens <= g.provider.budget {
 		t.Fatalf("fixture did not overflow a model input budget: %d", tokens)
 	}
+	done := make(chan map[string]any, 1)
+	go func() {
+		data, _ := json.Marshal(map[string]any{"id": "action-finished", "type": "note", "session_key": key, "event_id": "timeline-finished", "text": "动作已经完成"})
+		response, _ := g.Handle(context.Background(), data)
+		var result map[string]any
+		_ = json.Unmarshal(response, &result)
+		done <- result
+	}()
+	select {
+	case <-p.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("action result did not start compaction")
+	}
+	if !containsMessage(g.store.GetHistory(key), "new-tail-000") {
+		t.Fatal("compaction discarded raw history before the summary committed")
+	}
 	close(p.release)
-	r := callGateway(t, g, map[string]any{"id": "after-256-notes", "type": "decide", "session_key": key, "text": "summarize the actual timeline result"})
+	var recorded map[string]any
+	select {
+	case recorded = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("action result did not finish compaction")
+	}
+	if recorded["recorded"] != true {
+		t.Fatalf("action result was not compacted: %+v", recorded)
+	}
+	if containsMessage(g.store.GetHistory(key), "new-tail-000") || g.store.GetSummary(key) == "" {
+		t.Fatal("completed backlog remained raw after the action result")
+	}
+	r := callGateway(t, g, map[string]any{"id": "after-action", "type": "decide", "session_key": key, "text": "下一步"})
 	if r["kind"] != "complete" {
-		t.Fatalf("backlog prevented the next ordinary decision: %+v", r)
+		t.Fatalf("compacted history prevented the next decision: %+v", r)
 	}
 	summaries, decisions := 0, 0
 	for _, messages := range p.snapshotCalls() {
@@ -360,8 +411,8 @@ func TestGateway256RuntimeNotesCompactInBatchesAndKeepNewestTail(t *testing.T) {
 			}
 		} else {
 			decisions++
-			if !containsMessage(messages, "new-tail-254") || !containsMessage(messages, "new-tail-255") {
-				t.Fatal("new runtime tail was lost before the next decision")
+			if containsMessage(messages, "new-tail-000") || !containsMessage(messages, "summary of exactly a") {
+				t.Fatal("next decision reread the raw backlog or missed the summary")
 			}
 			if messageTokens(messages)+8192 > g.provider.budget {
 				t.Fatal("decision context exceeded its full input/output budget")
@@ -370,9 +421,6 @@ func TestGateway256RuntimeNotesCompactInBatchesAndKeepNewestTail(t *testing.T) {
 	}
 	if summaries < 2 || summaries > maxSummaryBatches || decisions != 1 {
 		t.Fatalf("unexpected model call shape summaries=%d decisions=%d", summaries, decisions)
-	}
-	if !containsMessage(g.store.GetHistory(key), "new-tail-255") {
-		t.Fatal("latest complete runtime turn was deleted")
 	}
 }
 
@@ -482,7 +530,7 @@ func TestResidentSubprocessRestartAndInterruptedRequest(t *testing.T) {
 	if r := p.request(t, first); r["history_messages"] != float64(0) {
 		t.Fatal("duplicate changed response after restart", r)
 	}
-	if r := p.request(t, map[string]any{"id": "second", "type": "resume", "session_key": key, "text": "new runtime fact"}); r["history_messages"] != float64(3) {
+	if r := p.request(t, map[string]any{"id": "second", "type": "resume", "session_key": key, "text": "new runtime fact"}); r["history_messages"] != float64(0) {
 		t.Fatal("history did not survive restart", r)
 	}
 	if r := p.request(t, map[string]any{"id": "other", "type": "decide", "session_key": session.BuildOpaqueSessionKey("dashboard/robot/bob/c1"), "text": "isolated"}); r["history_messages"] != float64(0) {
@@ -515,7 +563,7 @@ func TestResidentSubprocessRestartAndInterruptedRequest(t *testing.T) {
 	if r := p.request(t, interrupted); r["error_code"] != "request_interrupted" {
 		t.Fatal("interrupted decision was regenerated", r)
 	}
-	if r := p.request(t, map[string]any{"id": "after-kill", "type": "decide", "session_key": key, "text": "check recovered state"}); r["history_messages"] != float64(5) {
+	if r := p.request(t, map[string]any{"id": "after-kill", "type": "decide", "session_key": key, "text": "check recovered state"}); r["history_messages"] != float64(2) {
 		t.Fatal("incomplete turn leaked into recovery", r)
 	}
 	p.request(t, map[string]any{"id": "shutdown-final", "type": "shutdown"})

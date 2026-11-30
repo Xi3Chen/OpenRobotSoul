@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from datetime import timedelta
@@ -260,6 +261,73 @@ class LanguageSessionTests(unittest.TestCase):
 
         self.assertEqual(captured["skill_description"], "按距离向后平移；后方盲区。")
         self.assertEqual(captured["parameter_schema"]["distance_m"]["maximum"], 3.0)
+
+    def test_speech_events_arrive_before_the_final_response(self):
+        script = self.root / "speech_gateway.py"
+        script.write_text(
+            "import json, sys\n"
+            "request = json.loads(sys.stdin.readline())\n"
+            "def emit(event, **extra):\n"
+            "    sys.stdout.write(json.dumps({'id': request['id'], 'event': event, **extra}, ensure_ascii=False) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "emit('speech', text='今天天气不错。')\n"
+            "emit('speech', text='我们去公园吧。')\n"
+            "sys.stdout.write(json.dumps({'id': request['id'], 'reply': '今天天气不错。我们去公园吧。'}) + '\\n')\n"
+            "sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        import sys
+        session = LanguageSession.start([sys.executable, str(script)], timeout_seconds=5)
+        self.session = session
+        heard = []
+        session.set_speech_handlers(heard.append)
+        body = session.request({"type": "decide", "text": "天气"})
+        self.assertEqual(heard, ["今天天气不错。", "我们去公园吧。"])
+        self.assertEqual(body["reply"], "今天天气不错。我们去公园吧。")
+
+    def test_replaced_turn_ignores_late_speech_events(self):
+        ready = self.root / "ready"
+        flag = self.root / "release"
+        script = self.root / "late_speech_gateway.py"
+        script.write_text(
+            "import json, os, sys, time\n"
+            "request = json.loads(sys.stdin.readline())\n"
+            "open(sys.argv[1], 'w').close()\n"
+            "while not os.path.exists(sys.argv[2]):\n"
+            "    time.sleep(0.01)\n"
+            "sys.stdout.write(json.dumps({'id': request['id'], 'event': 'speech', 'text': '过期的一句。'}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdout.write(json.dumps({'id': request['id'], 'reply': '过期的一句。'}) + '\\n')\n"
+            "sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        import sys
+        from threading import Thread
+        session = LanguageSession.start(
+            [sys.executable, str(script), str(ready), str(flag)],
+            timeout_seconds=5,
+        )
+        self.session = session
+        heard = []
+        session.set_speech_handlers(heard.append)
+        holder: dict[str, object] = {}
+
+        def ask() -> None:
+            holder["body"] = session.request({"type": "decide", "text": "天气"})
+
+        thread = Thread(target=ask)
+        thread.start()
+        for _ in range(200):
+            if ready.exists():
+                break
+            time.sleep(0.01)
+        self.assertTrue(ready.exists())
+        session.invalidate_speech()
+        flag.write_text("go", encoding="utf-8")
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(heard, [])
+        self.assertEqual(holder["body"]["reply"], "过期的一句。")
 
 
 class LanguageGatewayTests(unittest.TestCase):

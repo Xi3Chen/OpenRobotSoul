@@ -8,6 +8,7 @@ from robotsoul.voice.engine import SynthesizedAudio
 from robotsoul.voice.reply_speech import (
     ReplySpeechPipeline,
     cache_phrases_from_env,
+    remainder_after_spoken,
     split_reply_units,
 )
 
@@ -75,6 +76,14 @@ class SplitUnitsTests(unittest.TestCase):
     def test_empty_text_has_no_units(self):
         self.assertEqual(split_reply_units("   "), [])
 
+    def test_remainder_keeps_the_unspoken_tail(self):
+        self.assertEqual(
+            remainder_after_spoken(["今天天气不错。"], "今天天气不错。我们去公园吧。"),
+            "我们去公园吧。",
+        )
+        self.assertEqual(remainder_after_spoken(["今天天气不错。"], "今天天气不错。"), "")
+        self.assertIsNone(remainder_after_spoken(["今天天气不错。"], "抱歉，这个操作没有成功。"))
+
     def test_cache_phrases_env(self):
         import os
         from unittest.mock import patch
@@ -134,6 +143,32 @@ class ReplyPipelineTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertTrue(result["timing"].aborted)
         self.assertGreaterEqual(speaker.stopped, 1)
+
+    def test_feed_synthesizes_the_first_sentence_before_the_next_one_arrives(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        class WaitingEngine(FakeEngine):
+            def synthesize(self, text):
+                self.calls.append(text)
+                if len(self.calls) == 1:
+                    started.set()
+                    release.wait(2)
+                return SynthesizedAudio((0.1, -0.1), 16000)
+
+        engine = WaitingEngine()
+        speaker = StreamingSpeaker()
+        pipeline = ReplySpeechPipeline(engine, speaker)
+        pipeline.feed("今天天气不错。")
+        self.assertTrue(started.wait(1))
+        self.assertTrue(engine.calls)
+        pipeline.feed("我们去公园吧。")
+        release.set()
+        timing = pipeline.finish()
+        self.assertFalse(timing.aborted)
+        self.assertEqual(engine.calls[0][:2], "今天")
+        self.assertTrue(any("公园" in call for call in engine.calls))
+        self.assertEqual(speaker.finished, 1)
 
 
 if __name__ == "__main__":

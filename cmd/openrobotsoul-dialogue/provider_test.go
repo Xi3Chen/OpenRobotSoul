@@ -11,7 +11,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/session"
 )
 
-func TestConfiguredHTTPProviderUsesNonStreamingToolsFreeRequest(t *testing.T) {
+func TestConfiguredHTTPProviderStreamsTheDecisionWithoutTools(t *testing.T) {
 	requests := make(chan map[string]any, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture-key" {
@@ -22,6 +22,10 @@ func TestConfiguredHTTPProviderUsesNonStreamingToolsFreeRequest(t *testing.T) {
 			t.Error(err)
 		}
 		requests <- payload
+		if payload["stream"] == true {
+			writeDecisionSSE(w, `{"kind":"complete","reply":"HTTP fixture result"}`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "fixture", "model": "fixture-model", "choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": `{"kind":"complete","reply":"HTTP fixture result"}`}}}})
 	}))
@@ -45,8 +49,8 @@ func TestConfiguredHTTPProviderUsesNonStreamingToolsFreeRequest(t *testing.T) {
 		t.Fatal(response)
 	}
 	request := <-requests
-	if request["stream"] == true {
-		t.Fatal("dialogue decision used streaming")
+	if request["stream"] != true {
+		t.Fatal("dialogue decision did not stream the reply")
 	}
 	if tools, exists := request["tools"]; exists && tools != nil {
 		if list, ok := tools.([]any); !ok || len(list) != 0 {
@@ -56,6 +60,21 @@ func TestConfiguredHTTPProviderUsesNonStreamingToolsFreeRequest(t *testing.T) {
 	if len(request["messages"].([]any)) != 2 {
 		t.Fatal("first turn had unexpected history")
 	}
+}
+
+func writeDecisionSSE(w http.ResponseWriter, content string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	writeEvent := func(payload map[string]any) {
+		raw, _ := json.Marshal(payload)
+		_, _ = w.Write(append(append([]byte("data: "), raw...), '\n', '\n'))
+	}
+	writeEvent(map[string]any{
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": content}}},
+	})
+	writeEvent(map[string]any{
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+	})
+	_, _ = w.Write([]byte("data: [DONE]\n\n"))
 }
 
 func TestStartupFailsForCorruptStorageInsteadOfUsingLegacy(t *testing.T) {

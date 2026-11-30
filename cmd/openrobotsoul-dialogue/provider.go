@@ -125,7 +125,9 @@ func loadProvider(path string) (providers.LLMProvider, string, time.Duration, di
 }
 
 // Intentionally implements only LLMProvider. Optional streaming, search and
-// stateful provider interfaces cannot bypass the checks in Chat.
+// stateful provider interfaces cannot bypass the checks in Chat. Decision
+// calls still read a streaming provider internally so a completed reply
+// sentence can be spoken before the final JSON object is validated.
 type guardedProvider struct {
 	inner  providers.LLMProvider
 	store  *ledger
@@ -171,7 +173,7 @@ func (p *guardedProvider) Chat(ctx context.Context, messages []providers.Message
 	if tokens > p.budget {
 		return deny(&codedError{"context_budget", "complete dialogue context exceeds the model budget; history was retained"})
 	}
-	response, err := p.inner.Chat(ctx, cloneMessages(messages), nil, model, options)
+	response, err := p.complete(ctx, messages, model, options, purpose)
 	if err != nil {
 		return deny(err)
 	}
@@ -203,6 +205,28 @@ func (p *guardedProvider) Chat(ctx context.Context, messages []providers.Message
 		}
 	}
 	return response, nil
+}
+
+// complete prefers a streaming read for decision calls. Sentences are emitted
+// through the context speech hook as soon as they close. A stream that fails
+// before any sentence was spoken falls back to one ordinary request. A stream
+// that already spoke does not retry, because a second answer would talk over
+// the first.
+func (p *guardedProvider) complete(ctx context.Context, messages []providers.Message, model string, options map[string]any, purpose callPurpose) (*providers.LLMResponse, error) {
+	cloned := cloneMessages(messages)
+	emitter, _ := ctx.Value(speechKey{}).(speechEmitter)
+	streamer, canStream := p.inner.(providers.StreamingProvider)
+	if purpose == purposeDecision && canStream && emitter != nil {
+		speaker := &replySpeaker{emit: emitter}
+		response, err := streamer.ChatStream(ctx, cloned, nil, model, options, func(accumulated string) {
+			speaker.Feed(accumulated)
+		})
+		if err != nil && !speaker.spoken() {
+			return p.inner.Chat(ctx, cloneMessages(messages), nil, model, options)
+		}
+		return response, err
+	}
+	return p.inner.Chat(ctx, cloned, nil, model, options)
 }
 
 func parseObject(content string) (map[string]any, error) {

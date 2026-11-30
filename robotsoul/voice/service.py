@@ -24,7 +24,7 @@ from robotsoul.voice.core import (
 from robotsoul.voice.engine import VoiceEngineError, WakeDetection
 from robotsoul.voice.greeting import greeting_for_local_time
 from robotsoul.voice.monitor import AudioLevelMonitor
-from robotsoul.voice.reply_speech import ReplySpeechPipeline
+from robotsoul.voice.reply_speech import ReplySpeechPipeline, remainder_after_spoken
 from robotsoul.voice.speech_api import SpeechApiError
 from robotsoul.voice.transcript import is_wake_only
 
@@ -260,6 +260,12 @@ class VoiceService:
         # back so the reply never talks over the command itself.
         self._utterance_active = False
         self._deferred_reply: tuple[str, int, int | None] | None = None
+        self._speech_session: Any = None
+        self._speech_lock = Lock()
+        self._speech_epoch: int | None = None
+        self._speech_open = False
+        self._speech_parts: list[str] = []
+        self._speech_started = False
         self._turn_marks: dict[str, float] = {}
         self._recent_dispatch_text = ""
         self._recent_dispatch_until = 0.0
@@ -1294,6 +1300,7 @@ class VoiceService:
         self.gate.hold("runtime")
         self._stop_spoken_output()
         self.runtime_executor.supersede()
+        self._arm_streamed_reply()
         self._note("Info", f"提交运行时：{cleaned}")
         self._reset_utterance()
         try:
@@ -1447,10 +1454,16 @@ class VoiceService:
                 success = False
                 self._note("Info", f"运行时返回 id={task_id} 状态={status} 结论={response}")
             response = self._spoken_reply(response, success=success)
-            # Long replies cost seconds of TTS before the first audio; a short
-            # acknowledgement keeps the turn responsive. A clarification question
-            # is the whole point of the turn, so never shorten it.
-            if status not in {"awaiting_input", "waiting_event", "cancel_requested"}:
+            started, parts = self._take_stream(epoch)
+            remainder = remainder_after_spoken(parts, response) if started else None
+            if started and remainder is None:
+                self._stop_streamed_playback()
+            # A sentence that already started playing is the user's answer.
+            # Keep reading it instead of replacing a long reply with a short ack.
+            # Other replies stay short so TTS does not wait on a paragraph.
+            if started and remainder is not None:
+                pass
+            elif status not in {"awaiting_input", "waiting_event", "cancel_requested"}:
                 response = _shorten_spoken_reply(response, success, self._max_spoken_chars)
             self._turn_mark("runtime_done")
             self.gate.hold("playback")
@@ -1459,15 +1472,98 @@ class VoiceService:
                 # A speculative command can finish before the user stops
                 # talking; wait for the ASR endpoint so TTS never talks over
                 # the command itself.
+                if started:
+                    self._stop_streamed_playback()
                 self._deferred_reply = (response, generation, epoch)
                 self._turn_mark("reply_deferred")
                 self._note("Info", "指令已执行，等用户说完再播报")
+                return
+            if started and remainder is not None:
+                self._finish_streamed_reply(remainder, generation, epoch)
                 return
             self._speak_reply(response, generation, epoch)
         except Exception as exc:
             self._release_turn("runtime")
             self._release_turn("playback")
             self._fail(exc)
+
+    def bind_speech_session(self, session: Any) -> None:
+        """Listen for reply sentences from the resident dialogue process."""
+        self._speech_session = session
+        setter = getattr(session, "set_speech_handlers", None)
+        if callable(setter):
+            setter(self.accept_streamed_sentence, self.abort_streamed_reply)
+
+    def _arm_streamed_reply(self) -> None:
+        session = self._speech_session
+        invalidate = getattr(session, "invalidate_speech", None)
+        if callable(invalidate):
+            invalidate()
+        pipeline = self._reply_pipeline
+        if pipeline is not None:
+            pipeline.reset()
+        with self._speech_lock:
+            self._speech_epoch = self.runtime_executor.epoch
+            self._speech_open = True
+            self._speech_parts = []
+            self._speech_started = False
+
+    def accept_streamed_sentence(self, text: str) -> None:
+        """Start TTS for one completed model sentence. Safe to call from the task thread."""
+        sentence = " ".join(str(text).split())
+        if not sentence or self.speaker is None:
+            return
+        if self.arbiter.state in {CaptureState.CALL, CaptureState.CALL_RECONNECTING}:
+            return
+        with self._speech_lock:
+            if not self._speech_open or self.runtime_executor.epoch != self._speech_epoch:
+                return
+            if self._utterance_active:
+                return
+            self._speech_parts.append(sentence)
+            self._speech_started = True
+        self._note("Info", f"回复成句，开始播报：{sentence}")
+        try:
+            self._reply_pipeline_instance().feed(
+                sentence,
+                on_first_audio=lambda: self._turn_mark("first_audio"),
+                on_chunk=lambda chunk, rate: self._push_level("output", chunk, rate),
+            )
+        except Exception as exc:  # noqa: BLE001 - the final reply can still be spoken
+            self._note("Warning", f"提前播报失败：{type(exc).__name__}: {exc}")
+
+    def abort_streamed_reply(self) -> None:
+        with self._speech_lock:
+            if not self._speech_open or self.runtime_executor.epoch != self._speech_epoch:
+                return
+            self._speech_parts.clear()
+            started = self._speech_started
+            self._speech_started = False
+            self._speech_open = False
+        if started:
+            self._stop_streamed_playback()
+            self._note("Info", "提前播报已取消")
+
+    def _take_stream(self, epoch: int | None) -> tuple[bool, list[str]]:
+        with self._speech_lock:
+            if epoch is None or epoch != self._speech_epoch:
+                return False, []
+            started = self._speech_started
+            parts = list(self._speech_parts)
+            self._speech_started = False
+            self._speech_parts = []
+            self._speech_open = False
+            return started, parts
+
+    def _stop_streamed_playback(self) -> None:
+        pipeline = self._reply_pipeline
+        if pipeline is None:
+            return
+        pipeline.stop()
+        try:
+            pipeline.finish()
+        except (SpeechApiError, VoiceEngineError):
+            return
 
     def _speak_reply(self, response: str, generation: int, epoch: int | None = None) -> None:
         """Synthesize and play one reply, using the low-latency unit pipeline."""
@@ -1497,6 +1593,33 @@ class VoiceService:
             if not self._turn_replaced(epoch):
                 self._finish_reply()
             return
+        self._finish_playback(timing, epoch)
+
+    def _finish_streamed_reply(self, remainder: str, generation: int, epoch: int | None) -> None:
+        """Play any unspoken tail, then wait for audio that already started."""
+        if generation != self.arbiter.generation or self._turn_replaced(epoch):
+            self._stop_streamed_playback()
+            self._release_turn("playback")
+            self._note("Warning", "合成完成但会话已更换，未播放")
+            return
+        pipeline = self._reply_pipeline_instance()
+        if remainder.strip():
+            pipeline.feed(
+                remainder,
+                on_first_audio=lambda: self._turn_mark("first_audio"),
+                on_chunk=lambda chunk, rate: self._push_level("output", chunk, rate),
+            )
+        try:
+            timing = pipeline.finish()
+        except (SpeechApiError, VoiceEngineError) as exc:
+            self._note("Warning", f"合成接口失败：{exc}")
+            self._release_turn("playback")
+            if not self._turn_replaced(epoch):
+                self._finish_reply()
+            return
+        self._finish_playback(timing, epoch)
+
+    def _finish_playback(self, timing: Any, epoch: int | None) -> None:
         self._last_reply_timing = timing.as_dict()
         self._turn_mark("reply_done")
         if timing.aborted:

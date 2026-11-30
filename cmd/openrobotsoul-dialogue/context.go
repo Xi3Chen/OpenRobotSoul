@@ -143,8 +143,8 @@ func newReliableContextWithOptions(store *ledger, provider providers.LLMProvider
 	if summaryBudget <= 0 {
 		summaryBudget = summaryMaxTokens
 	}
-	// Compress after runtime notes once history is near the budget, not only on
-	// the next user decide turn. Entry count is a secondary early trigger.
+	// End-of-turn summarization still waits until history is near the budget.
+	// Action results do not: compactCompleted runs before the note is acknowledged.
 	return &reliableContext{store: store, provider: provider, model: model, budget: budget, summaryBudget: summaryBudget, threshold: 8, ctx: ctx, cancel: cancel, jobs: map[string]*summaryJob{}}
 }
 
@@ -196,9 +196,43 @@ func (c *reliableContext) Compact(ctx context.Context, request *agent.CompactReq
 	return nil
 }
 
+// compactCompleted folds every finished turn into the summary. Action results
+// call this before returning, so the next command does not spend its decision
+// on compaction. In-flight decisions still keep the newest turns.
+func (c *reliableContext) compactCompleted(ctx context.Context, key string) error {
+	for attempt := 0; attempt < maxSummaryBatches; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		job, owned := c.acquire(key)
+		if job == nil {
+			return errors.New("context manager is closed")
+		}
+		if !owned {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.ctx.Done():
+				return c.ctx.Err()
+			case <-job.done:
+			}
+			continue
+		}
+		defer c.release(key, job)
+		// Target zero means fold every finished turn, not only the overflow above
+		// one third of the window. The next command then starts from the summary.
+		return c.compactBatches(ctx, key, 0, 0)
+	}
+	return &codedError{"context_budget", "summary workers did not release enough context within the bounded compaction limit"}
+}
+
 func (c *reliableContext) nearLimitTokens() int {
-	// Start background compression before the next decide needs a full third of
-	// the window, so action-result notes shrink history while the robot is idle.
+	// End-of-turn background compression starts before the next decide needs a
+	// full third of the window. Action results compact separately, before the
+	// note is acknowledged.
 	near := c.budget / 4
 	if near < 1024 {
 		near = 1024
@@ -245,7 +279,7 @@ func (c *reliableContext) startSummary(key string) {
 		defer c.release(key, job)
 		ctx, cancel := context.WithTimeout(c.ctx, 45*time.Second)
 		defer cancel()
-		if err := c.compactBatches(ctx, key, c.budget/3); err != nil && !errors.Is(err, context.Canceled) {
+		if err := c.compactBatches(ctx, key, c.budget/3, 2); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "dialogue summary retained original history:", err)
 		}
 	}()
@@ -277,7 +311,7 @@ func (c *reliableContext) compactNow(ctx context.Context, key string) error {
 		}
 		if owned {
 			defer c.release(key, job)
-			return c.compactBatches(ctx, key, target)
+			return c.compactBatches(ctx, key, target, 2)
 		}
 		select {
 		case <-ctx.Done():
@@ -298,7 +332,7 @@ func (c *reliableContext) compactNow(ctx context.Context, key string) error {
 	return &codedError{"context_budget", "summary workers did not release enough context within the bounded compaction limit"}
 }
 
-func (c *reliableContext) compactBatches(ctx context.Context, key string, target int) error {
+func (c *reliableContext) compactBatches(ctx context.Context, key string, target int, keepTurns int) error {
 	generation := c.store.snapshot(key).Generation
 	for batch := 0; batch < maxSummaryBatches; batch++ {
 		if err := ctx.Err(); err != nil {
@@ -314,7 +348,16 @@ func (c *reliableContext) compactBatches(ctx context.Context, key string, target
 		if batch > 0 && stateTokens(before) <= target {
 			return nil
 		}
-		committed, err := c.summarize(ctx, key)
+		committed, err := c.summarize(ctx, key, keepTurns)
+		if errors.Is(err, errNothingToCompact) {
+			// Idle compaction has already folded every finished turn. An in-flight
+			// decision still refuses to drop its reserved tail when that tail is
+			// what overflows the window.
+			if keepTurns == 0 || stateTokens(c.store.snapshot(key)) <= target {
+				return nil
+			}
+			return &codedError{"context_budget", "no complete old turn is available for context compaction; original history was retained"}
+		}
 		if err != nil {
 			return err
 		}
@@ -334,14 +377,16 @@ func (c *reliableContext) compactBatches(ctx context.Context, key string, target
 	return &codedError{"context_budget", "dialogue backlog exceeds the bounded summary batch limit; original records were retained"}
 }
 
-func (c *reliableContext) summarize(ctx context.Context, key string) (bool, error) {
-	snapshot, ok := c.store.summarySnapshotWithReserve(key, 2, c.budget, c.summaryBudget)
+var errNothingToCompact = errors.New("no complete turn is available for context compaction")
+
+func (c *reliableContext) summarize(ctx context.Context, key string, keepTurns int) (bool, error) {
+	snapshot, ok := c.store.summarySnapshotWithReserve(key, keepTurns, c.budget, c.summaryBudget)
 	if !ok {
-		fallback, fallbackOK := c.store.fallbackSummarySnapshot(key, 2)
+		fallback, fallbackOK := c.store.fallbackSummarySnapshot(key, keepTurns)
 		if fallbackOK {
 			return c.commitFallbackSummary(fallback, errors.New("no complete old turn fits the summary input budget"))
 		}
-		return false, &codedError{"context_budget", "no complete old turn is available for context compaction; original history was retained"}
+		return false, errNothingToCompact
 	}
 	messages := summaryMessages(snapshot.Summary, snapshot.Entries)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)

@@ -173,4 +173,7 @@ def create_voice_service(
             local_tts.stop()
         raise
     service.runtime_conversation = conversation_for_voice
+    session = getattr(getattr(runtime, "agent", None), "session", None)
+    if session is not None:
+        service.bind_speech_session(session)
     return service, config

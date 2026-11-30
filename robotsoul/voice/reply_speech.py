@@ -18,13 +18,17 @@ TTS pipeline still overlaps synthesis with playback.
 
 The pipeline is abortable: ``stop`` cancels the producer and stops the speaker,
 which is what barge-in and a replaced utterance need.
+
+``feed`` accepts one completed sentence while the model is still writing the
+rest. Synthesis of that sentence starts immediately; ``finish`` waits until the
+queued audio has been played.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any, Callable, Sequence
@@ -57,6 +61,31 @@ def cache_phrases_from_env(default: Sequence[str] = DEFAULT_CACHE_PHRASES) -> li
     if not raw.strip():
         return []
     return [item.strip() for item in raw.split(";") if item.strip()]
+
+
+def remainder_after_spoken(spoken: Sequence[str], final: str) -> str | None:
+    """Return the unspoken tail when ``spoken`` is a whitespace-insensitive prefix.
+
+    ``None`` means the final text diverges from what was already sent to TTS.
+    An empty string means the spoken sentences already cover the final text.
+    """
+    compact_spoken = "".join("".join(part.split()) for part in spoken)
+    if not compact_spoken:
+        return None
+    index_map: list[int] = []
+    compact: list[str] = []
+    for index, char in enumerate(final):
+        if char.isspace():
+            continue
+        compact.append(char)
+        index_map.append(index)
+    compact_final = "".join(compact)
+    if not compact_final.startswith(compact_spoken):
+        return None
+    if len(compact_final) == len(compact_spoken):
+        return ""
+    last = index_map[len(compact_spoken) - 1]
+    return final[last + 1 :].lstrip()
 
 
 def split_reply_units(text: str, *, max_first: int = DEFAULT_MAX_FIRST_CHARS,
@@ -110,6 +139,24 @@ class SpeechTiming:
         }
 
 
+class _Utterance:
+    """One reply being synthesized ahead of the player."""
+
+    def __init__(self, *, on_first_audio: Callable[[], None] | None,
+                 on_chunk: Callable[[Any, int], None] | None) -> None:
+        self.units: Queue = Queue()
+        self.audio: Queue = Queue()
+        self.done = Event()
+        self.timing = SpeechTiming(text="")
+        self.started = monotonic()
+        self.cache_hits = 0
+        self.closing = False
+        self.fresh = True
+        self.error: BaseException | None = None
+        self.on_first_audio = on_first_audio
+        self.on_chunk = on_chunk
+
+
 class ReplySpeechPipeline:
     """Synthesize a reply unit by unit while the player consumes chunks."""
 
@@ -129,6 +176,7 @@ class ReplySpeechPipeline:
         self._cache_lock = Lock()
         self._stop = Event()
         self._speak_lock = Lock()
+        self._session: _Utterance | None = None
 
     @property
     def cache_size(self) -> int:
@@ -177,100 +225,156 @@ class ReplySpeechPipeline:
     def speak(self, text: str, *, on_first_audio: Callable[[], None] | None = None,
               on_chunk: Callable[[Any, int], None] | None = None) -> SpeechTiming:
         """Speak ``text``; returns timing details (first audio, cache hits, abort)."""
-        timing = SpeechTiming(text=str(text))
-        units = split_reply_units(text, max_first=self.max_first, max_unit=self.max_unit)
-        timing.units = len(units)
-        if not units:
-            return timing
-        with self._speak_lock:
-            self._stop.clear()
-            started = monotonic()
-            audio_queue: Queue = Queue()
-            cache_hits = 0
-
-            def produce() -> None:
-                nonlocal cache_hits
-                try:
-                    for unit in units:
-                        if self._stop.is_set():
-                            return
-                        audio, hit = self._audio_for(unit)
-                        if hit:
-                            cache_hits += 1
-                        if self._stop.is_set():
-                            return
-                        if audio is None:
-                            continue
-                        audio_queue.put(audio)
-                except Exception as exc:  # noqa: BLE001 - surfaced through the queue
-                    audio_queue.put(exc)
-                finally:
-                    audio_queue.put(None)
-
-            producer = Thread(target=produce, daemon=True, name="tts-reply")
-            producer.start()
-            chunked = self._streaming_speaker()
-            started_player = False
-            try:
-                item = audio_queue.get()
-                if item is None:
-                    return timing
-                if isinstance(item, Exception):
-                    raise item
-                audio = item
-                sample_rate = int(getattr(audio, "sample_rate", self.sample_rate))
-                if chunked:
-                    self.speaker.start(sample_rate)
-                    started_player = True
-                played = 0
-                while audio is not None:
-                    if self._stop.is_set():
-                        timing.aborted = True
-                        break
-                    if isinstance(audio, Exception):
-                        raise audio
-                    samples = getattr(audio, "samples", audio)
-                    chunk_rate = int(getattr(audio, "sample_rate", sample_rate))
-                    if on_chunk is not None:
-                        on_chunk(samples, chunk_rate)
-                    try:
-                        if chunked:
-                            self.speaker.write(samples)
-                        else:
-                            replaced = self.speaker.play(samples, chunk_rate)
-                            if replaced is True:
-                                timing.aborted = True
-                                break
-                    except _PLAYBACK_ERRORS:
-                        # The backend was stopped (barge-in) or the sink died:
-                        # the reply is aborted, not a service failure.
-                        timing.aborted = True
-                        break
-                    played += 1
-                    if played == 1:
-                        timing.first_audio_ms = (monotonic() - started) * 1000.0
-                        if on_first_audio is not None:
-                            on_first_audio()
-                    audio = audio_queue.get()
-                timing.cache_hits = cache_hits
-            finally:
-                if not timing.aborted:
-                    timing.aborted = self._stop.is_set()
-                self._stop.set()
-                if chunked and started_player:
-                    try:
-                        self.speaker.finish()
-                    except _PLAYBACK_ERRORS:
-                        pass
-                producer.join(timeout=1.0)
-                timing.total_ms = (monotonic() - started) * 1000.0
-                self._log(
-                    "Info",
-                    f"回复语音完成 单元={timing.units} 缓存命中={timing.cache_hits} "
-                    f"首音={timing.first_audio_ms and round(timing.first_audio_ms, 1)}ms "
-                    f"总耗时={round(timing.total_ms, 1)}ms",
-                )
+        if self._session is not None:
+            self.stop()
+            self.finish()
+        self._stop.clear()
+        self.feed(text, on_first_audio=on_first_audio, on_chunk=on_chunk)
+        timing = self.finish()
+        timing.text = str(text)
         return timing
+
+    def feed(self, text: str, *, on_first_audio: Callable[[], None] | None = None,
+             on_chunk: Callable[[Any, int], None] | None = None) -> None:
+        """Queue one completed sentence. Synthesis starts without waiting for later text."""
+        cleaned = str(text)
+        if not cleaned.strip() or self._stop.is_set():
+            return
+        with self._speak_lock:
+            if self._stop.is_set():
+                return
+            session = self._session
+            if session is None or session.closing:
+                session = self._start_session(on_first_audio, on_chunk)
+            elif on_first_audio is not None and session.on_first_audio is None:
+                session.on_first_audio = on_first_audio
+            if on_chunk is not None and session.on_chunk is None:
+                session.on_chunk = on_chunk
+            limit = self.max_first if session.fresh else self.max_unit
+            units = split_reply_units(cleaned, max_first=limit, max_unit=self.max_unit)
+            if not units:
+                return
+            session.fresh = False
+            session.timing.units += len(units)
+            if session.timing.text:
+                session.timing.text = f"{session.timing.text}{cleaned}"
+            else:
+                session.timing.text = cleaned
+            for unit in units:
+                session.units.put(unit)
+
+    def finish(self) -> SpeechTiming:
+        """Wait until every queued unit has been played or the utterance was stopped."""
+        with self._speak_lock:
+            session = self._session
+            self._session = None
+            if session is not None and not session.closing:
+                session.closing = True
+                session.units.put(None)
+        if session is None:
+            return SpeechTiming(text="")
+        session.done.wait()
+        timing = session.timing
+        self._log(
+            "Info",
+            f"回复语音完成 单元={timing.units} 缓存命中={timing.cache_hits} "
+            f"首音={timing.first_audio_ms and round(timing.first_audio_ms, 1)}ms "
+            f"总耗时={round(timing.total_ms, 1)}ms",
+        )
+        if session.error is not None:
+            raise session.error
+        return timing
+
+    def _start_session(self, on_first_audio: Callable[[], None] | None,
+                       on_chunk: Callable[[Any, int], None] | None) -> "_Utterance":
+        session = _Utterance(on_first_audio=on_first_audio, on_chunk=on_chunk)
+        self._session = session
+        Thread(target=self._produce, args=(session,), daemon=True, name="tts-reply").start()
+        Thread(target=self._play, args=(session,), daemon=True, name="tts-play").start()
+        return session
+
+    def _produce(self, session: "_Utterance") -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    unit = session.units.get(timeout=0.05)
+                except Empty:
+                    if session.closing:
+                        return
+                    continue
+                if unit is None or self._stop.is_set():
+                    return
+                try:
+                    audio, hit = self._audio_for(unit)
+                except Exception as exc:  # noqa: BLE001 - surfaced to finish()
+                    session.audio.put(exc)
+                    return
+                if hit:
+                    session.cache_hits += 1
+                if self._stop.is_set() or audio is None:
+                    return
+                session.audio.put(audio)
+        finally:
+            session.audio.put(None)
+
+    def _play(self, session: "_Utterance") -> None:
+        timing = session.timing
+        chunked = self._streaming_speaker()
+        started_player = False
+        played = 0
+        try:
+            while True:
+                audio = session.audio.get()
+                if audio is None or self._stop.is_set():
+                    break
+                if isinstance(audio, Exception):
+                    session.error = audio
+                    break
+                samples = getattr(audio, "samples", audio)
+                chunk_rate = int(getattr(audio, "sample_rate", self.sample_rate))
+                if session.on_chunk is not None:
+                    session.on_chunk(samples, chunk_rate)
+                try:
+                    if chunked:
+                        if not started_player:
+                            self.speaker.start(chunk_rate)
+                            started_player = True
+                        self.speaker.write(samples)
+                    else:
+                        replaced = self.speaker.play(samples, chunk_rate)
+                        if replaced is True:
+                            timing.aborted = True
+                            break
+                except _PLAYBACK_ERRORS:
+                    timing.aborted = True
+                    break
+                played += 1
+                if played == 1:
+                    timing.first_audio_ms = (monotonic() - session.started) * 1000.0
+                    if session.on_first_audio is not None:
+                        session.on_first_audio()
+        finally:
+            if not timing.aborted:
+                timing.aborted = self._stop.is_set()
+            timing.cache_hits = session.cache_hits
+            timing.total_ms = (monotonic() - session.started) * 1000.0
+            if chunked and started_player:
+                try:
+                    self.speaker.finish()
+                except _PLAYBACK_ERRORS:
+                    pass
+            session.done.set()
+
+    def reset(self) -> None:
+        """Stop the current utterance and allow the next sentence to start."""
+        if self._session is not None:
+            self.stop()
+            try:
+                self.finish()
+            except Exception:
+                # The aborted utterance already failed; the next one can still start.
+                pass
+        self._stop.clear()
 
     def stop(self) -> None:
         """Abort playback (used by barge-in); safe to call from another thread."""

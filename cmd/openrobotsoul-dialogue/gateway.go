@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -125,6 +127,8 @@ type gateway struct {
 	fake          bool
 	thinkingLevel string
 	closeOnce     sync.Once
+	output        io.Writer
+	outputMu      sync.Mutex
 }
 
 var managerSequence atomic.Uint64
@@ -303,9 +307,15 @@ func (g *gateway) dispatch(ctx context.Context, req request, payload map[string]
 		if err := g.store.Note(req.SessionKey, req.EventID, req.Text, req.UserText); err != nil {
 			return nil, false, err
 		}
-		// Action/runtime results arrive here. Compress as soon as history is near
-		// the budget so the next user utterance does not pay for overflow first.
-		g.context.maybeStartSummary(req.SessionKey)
+		// The action is finished. Fold its completed turns into the summary
+		// before acknowledging the note, so the next command does not compact.
+		// Stay inside the configured model timeout so a slow summary cannot
+		// outlive the client's read and get the process killed mid-commit.
+		compactCtx, cancel := context.WithTimeout(ctx, g.timeout)
+		defer cancel()
+		if err := g.context.compactCompleted(compactCtx, req.SessionKey); err != nil {
+			return nil, false, err
+		}
 		return map[string]any{"recorded": true}, false, nil
 	case "clear":
 		if err := g.context.Clear(ctx, req.SessionKey); err != nil {
@@ -327,6 +337,15 @@ func (g *gateway) dispatch(ctx context.Context, req request, payload map[string]
 		defer cancel()
 		turnCtx = context.WithValue(turnCtx, gateKey{}, gate)
 		turnCtx = context.WithValue(turnCtx, purposeKey{}, purposeDecision)
+		var spoken atomic.Bool
+		emit := func(text string) {
+			if strings.TrimSpace(text) == "" {
+				return
+			}
+			spoken.Store(true)
+			g.emitSpeech(req.ID, text)
+		}
+		turnCtx = context.WithValue(turnCtx, speechKey{}, speechEmitter(emit))
 		source := "user"
 		if req.Type == "resume" {
 			source = "runtime"
@@ -351,13 +370,63 @@ func (g *gateway) dispatch(ctx context.Context, req request, payload map[string]
 			err = g.store.Health()
 		}
 		if err != nil {
+			if spoken.Load() {
+				g.emitSpeechAbort(req.ID)
+			}
 			return nil, false, err
 		}
 		result, err := parseDecision(content)
+		if err != nil && spoken.Load() {
+			g.emitSpeechAbort(req.ID)
+		}
 		return result, false, err
 	default:
 		return nil, false, &codedError{"invalid_request", "unknown dialogue request type"}
 	}
+}
+
+func (g *gateway) setOutput(w io.Writer) {
+	g.outputMu.Lock()
+	g.output = w
+	g.outputMu.Unlock()
+}
+
+func (g *gateway) writeLine(payload []byte) error {
+	g.outputMu.Lock()
+	defer g.outputMu.Unlock()
+	if g.output == nil {
+		return nil
+	}
+	if _, err := g.output.Write(payload); err != nil {
+		return err
+	}
+	if _, err := g.output.Write([]byte{'\n'}); err != nil {
+		return err
+	}
+	if flusher, ok := g.output.(interface{ Flush() error }); ok {
+		return flusher.Flush()
+	}
+	return nil
+}
+
+func (g *gateway) emitSpeech(id, text string) {
+	line, err := json.Marshal(map[string]any{
+		"id": id, "version": 1, "event": "speech", "text": text,
+	})
+	if err != nil {
+		return
+	}
+	_ = g.writeLine(line)
+}
+
+func (g *gateway) emitSpeechAbort(id string) {
+	line, err := json.Marshal(map[string]any{
+		"id": id, "version": 1, "event": "speech_abort",
+	})
+	if err != nil {
+		return
+	}
+	_ = g.writeLine(line)
 }
 
 func (g *gateway) Close() {

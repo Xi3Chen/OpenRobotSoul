@@ -329,7 +329,7 @@ class BuiltDialogueSmokeTests(unittest.TestCase):
         response = restarted.request({"id": "next-fact", "type": "resume", "version": 1,
                                       "session_key": conversation.session_key, "text": "窗户是打开的"})
         self.assertEqual(response["kind"], "complete")
-        self.assertEqual(response["history_messages"], 3)
+        self.assertEqual(response["history_messages"], 0)
         isolated = restarted.request({"id": "isolated", "type": "decide", "version": 1,
                                       "session_key": replace(conversation, channel="dashboard").session_key,
                                       "text": "独立对话"})

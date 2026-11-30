@@ -986,6 +986,78 @@ class VoiceServiceTests(unittest.TestCase):
         finally:
             service.stop()
 
+    def test_a_completed_sentence_is_spoken_before_the_runtime_result(self):
+        from concurrent.futures import Future
+
+        started = threading.Event()
+
+        class Task:
+            task_id = "task-2"
+            error = None
+
+            class status:
+                value = "succeeded"
+
+        class Result:
+            task = Task()
+            reply = "今天天气不错。我们去公园吧。"
+            evaluation = None
+
+        engine = FakeEngine()
+        original = engine.synthesize
+
+        def synthesize(text):
+            audio = original(text)
+            if text.startswith("今天"):
+                started.set()
+            return audio
+
+        engine.synthesize = synthesize
+        speaker = type(self).StreamingProbe()
+        service = VoiceService(
+            capture=FakeCapture(available=False),
+            engine=engine,
+            run_text=lambda text: text,
+            speaker=speaker,
+            idle_probe_seconds=100,
+        )
+        try:
+            service._speech_open = True
+            service._speech_epoch = service.runtime_executor.epoch
+            service.accept_streamed_sentence("今天天气不错。")
+            self.assertTrue(started.wait(2))
+            self.assertTrue(engine.synthesized)
+            future = Future()
+            future.set_result(Result())
+            service._handle_runtime_result(future, service.arbiter.generation, service.runtime_executor.epoch)
+            spoken = "".join(engine.synthesized)
+            self.assertIn("今天", spoken)
+            self.assertIn("公园", spoken)
+            self.assertEqual(spoken.count("今天"), 1)
+            self.assertEqual(speaker.finished, 1)
+        finally:
+            service.stop()
+
+    class StreamingProbe:
+        supports_streaming = True
+
+        def __init__(self):
+            self.started = []
+            self.writes = []
+            self.finished = 0
+
+        def start(self, sample_rate):
+            self.started.append(sample_rate)
+
+        def write(self, samples):
+            self.writes.append(tuple(samples))
+
+        def finish(self, timeout=5.0):
+            self.finished += 1
+
+        def stop(self):
+            return
+
 
 if __name__ == "__main__":
     unittest.main()

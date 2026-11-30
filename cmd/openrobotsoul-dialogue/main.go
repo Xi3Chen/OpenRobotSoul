@@ -20,15 +20,13 @@ func serve(ctx context.Context, g *gateway, input io.Reader, output io.Writer) e
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	writer := bufio.NewWriter(output)
+	g.setOutput(writer)
 	for scanner.Scan() {
 		if len(scanner.Bytes()) == 0 {
 			continue
 		}
 		response, shutdown := g.Handle(ctx, scanner.Bytes())
-		if _, err := writer.Write(append(response, '\n')); err != nil {
-			return err
-		}
-		if err := writer.Flush(); err != nil {
+		if err := g.writeLine(response); err != nil {
 			return err
 		}
 		if shutdown {
