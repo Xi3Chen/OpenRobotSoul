@@ -420,11 +420,23 @@ class LanguageAgent:
         )
 
     def record_note(self, conversation: ConversationContext, event_id: str, text: str, user_text: str | None = None) -> None:
+        self._record_note(conversation, event_id, text, user_text, defer_compaction=False)
+
+    def record_queued_note(self, conversation: ConversationContext, event_id: str, text: str, user_text: str | None = None) -> None:
+        self._record_note(conversation, event_id, text, user_text, defer_compaction=True)
+
+    def _record_note(
+        self, conversation: ConversationContext, event_id: str, text: str, user_text: str | None,
+        *, defer_compaction: bool,
+    ) -> None:
         # Raw start() remains available to existing stateless process adapters.
         if getattr(self.session, "protocol_version", 0) != 1:
             return
-        response = self.session.request({"session_key": conversation.session_key, "event_id": event_id,
-                                         "text": text, "user_text": user_text or "", "type": "note", "version": 1})
+        payload = {"session_key": conversation.session_key, "event_id": event_id, "text": text,
+                   "user_text": user_text or "", "type": "note", "version": 1}
+        if defer_compaction:
+            payload["defer_compaction"] = True
+        response = self.session.request(payload)
         if response.get("recorded") is not True:
             raise LanguageGatewayError(str(response.get("reason", "无法保存任务结果")))
 

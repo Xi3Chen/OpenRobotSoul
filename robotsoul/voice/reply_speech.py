@@ -33,7 +33,8 @@ from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any, Callable, Sequence
 
-DEFAULT_CACHE_PHRASES = ("好的，", "已完成。", "抱歉，", "这个操作没有成功。")
+TIMEOUT_REPLY = "回答超时，请再问一次。"
+DEFAULT_CACHE_PHRASES = ("好的，", "已完成。", "抱歉，", "这个操作没有成功。", TIMEOUT_REPLY)
 DEFAULT_MAX_FIRST_CHARS = 6
 DEFAULT_MAX_UNIT_CHARS = 12
 _SENTENCE_ENDINGS = "。！？!?；;…"
@@ -237,8 +238,8 @@ class ReplySpeechPipeline:
     def feed(self, text: str, *, on_first_audio: Callable[[], None] | None = None,
              on_chunk: Callable[[Any, int], None] | None = None) -> None:
         """Queue one completed sentence. Synthesis starts without waiting for later text."""
-        cleaned = str(text)
-        if not cleaned.strip() or self._stop.is_set():
+        cleaned = str(text).strip()
+        if not cleaned or self._stop.is_set():
             return
         with self._speak_lock:
             if self._stop.is_set():
@@ -251,7 +252,9 @@ class ReplySpeechPipeline:
             if on_chunk is not None and session.on_chunk is None:
                 session.on_chunk = on_chunk
             limit = self.max_first if session.fresh else self.max_unit
-            units = split_reply_units(cleaned, max_first=limit, max_unit=self.max_unit)
+            units = [cleaned] if cleaned in DEFAULT_CACHE_PHRASES else split_reply_units(
+                cleaned, max_first=limit, max_unit=self.max_unit,
+            )
             if not units:
                 return
             session.fresh = False

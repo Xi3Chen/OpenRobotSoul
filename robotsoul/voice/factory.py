@@ -10,6 +10,7 @@ from typing import Any
 from robotsoul.resources import default_root
 from robotsoul.runlog import log as runtime_log
 from robotsoul.runtime import RobotRuntime
+from robotsoul.settings import default_voice_config_path
 from robotsoul.voice.audio import (
     InterruptibleOutput,
     PulseAudioCapture,
@@ -29,20 +30,13 @@ from robotsoul.voice.service import VoiceService
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-PACKAGED_DATA = Path(__file__).resolve().parents[1] / "data"
-
-
-def _default_voice_config() -> Path:
-    project_config = PROJECT_ROOT / "config" / "voice.json"
-    packaged_config = PACKAGED_DATA / "voice.json"
-    return project_config if project_config.is_file() else packaged_config
 
 
 def _device_id(configured: str, environment: str) -> str | int | None:
-    override = os.environ.get(environment)
-    if override:
-        return int(override) if override.isdecimal() else override
-    return None if configured == "default" else configured
+    selected = os.environ.get(environment, "").strip() or configured
+    if selected == "default":
+        return None
+    return int(selected) if selected.isdecimal() else selected
 
 
 def resolve_playback_output(configured_output: Any, system: Any) -> Any:
@@ -68,7 +62,7 @@ def create_voice_service(
     transcript_callback=None,
     run_text=None,
 ) -> tuple[VoiceService, VoiceConfig]:
-    config = load_voice_config(config_path or _default_voice_config())
+    config = load_voice_config(config_path or default_voice_config_path())
     robot_config = load_robot_deployment_config(default_robot_config_path())
     wake_phrases = parse_wake_phrases(config.wake_phrase, robot_config.robot_name)
     root = Path(resource_root or os.environ.get("ROBOTSOUL_VOICE_RESOURCE_ROOT") or default_root())

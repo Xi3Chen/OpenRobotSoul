@@ -154,6 +154,69 @@ Source #1
             source = resolve_pulse_source("usb-microphone")
         self.assertEqual(source, "alsa_input.2.analog-stereo")
 
+    def test_usb_microphone_recreates_ghost_dji_input_profile(self):
+        # After reboot Pulse may keep Active Profile=input:... while the source is gone.
+        card_listing = """
+Card #4
+	Name: alsa_card.usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01
+	Profiles:
+		input:analog-stereo: Analog Stereo Input (sinks: 0, sources: 1, priority: 65, available: yes)
+	Active Profile: input:analog-stereo
+"""
+        sources_before = """
+Source #1
+	Name: alsa_input.usb-Generic_USB2.0_Device_20170726905923-01.mono-fallback
+	Description: USB2.0 Device Mono
+	Properties:
+		device.bus = "usb"
+"""
+        sources_after = """
+Source #1
+	Name: alsa_input.usb-Generic_USB2.0_Device_20170726905923-01.mono-fallback
+	Description: USB2.0 Device Mono
+	Properties:
+		device.bus = "usb"
+Source #5
+	Name: alsa_input.usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01.analog-stereo
+	Description: Wireless Mic Rx Analog Stereo
+	Properties:
+		device.bus = "usb"
+		device.product.name = "Wireless Mic Rx"
+		udev.id = "usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01"
+"""
+        short_after = (
+            "1\talsa_input.usb-Generic_USB2.0_Device_20170726905923-01.mono-fallback\tmodule-alsa-card.c\ts16le 1ch 48000Hz\tSUSPENDED\n"
+            "5\talsa_input.usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01.analog-stereo\tmodule-alsa-card.c\ts24le 2ch 48000Hz\tIDLE\n"
+        )
+        calls: list[tuple[str, ...]] = []
+        source_list_calls = {"n": 0}
+
+        def fake_run(command, **_kwargs):
+            args = tuple(command)
+            calls.append(args)
+            if "cards" in args and "list" in args:
+                return type("Completed", (), {"returncode": 0, "stdout": card_listing})()
+            if "set-card-profile" in args:
+                return type("Completed", (), {"returncode": 0, "stdout": ""})()
+            if "set-source-mute" in args:
+                return type("Completed", (), {"returncode": 0, "stdout": ""})()
+            if "short" in args:
+                return type("Completed", (), {"returncode": 0, "stdout": short_after})()
+            if "sources" in args:
+                source_list_calls["n"] += 1
+                body = sources_before if source_list_calls["n"] == 1 else sources_after
+                return type("Completed", (), {"returncode": 0, "stdout": body})()
+            return type("Completed", (), {"returncode": 0, "stdout": ""})()
+
+        with patch("robotsoul.voice.audio.shutil.which", return_value="pactl"), patch(
+            "robotsoul.voice.audio.subprocess.run", side_effect=fake_run
+        ):
+            source = resolve_pulse_source("usb-microphone")
+        self.assertIn("Wireless_Mic_Rx", source or "")
+        profile_calls = [c for c in calls if "set-card-profile" in c]
+        self.assertEqual(profile_calls[0][-1], "off")
+        self.assertEqual(profile_calls[1][-1], "input:analog-stereo")
+        self.assertTrue(any("set-source-mute" in c and c[-1] == "0" for c in calls))
     def test_pulse_capture_probe_requires_usb_microphone_and_reresolves_after_close(self):
         from robotsoul.voice.audio import PulseAudioCapture
 

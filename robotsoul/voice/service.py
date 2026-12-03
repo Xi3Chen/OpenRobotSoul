@@ -24,7 +24,7 @@ from robotsoul.voice.core import (
 from robotsoul.voice.engine import VoiceEngineError, WakeDetection
 from robotsoul.voice.greeting import greeting_for_local_time
 from robotsoul.voice.monitor import AudioLevelMonitor
-from robotsoul.voice.reply_speech import ReplySpeechPipeline, remainder_after_spoken
+from robotsoul.voice.reply_speech import TIMEOUT_REPLY, ReplySpeechPipeline, remainder_after_spoken
 from robotsoul.voice.speech_api import SpeechApiError
 from robotsoul.voice.transcript import is_wake_only
 
@@ -1695,8 +1695,11 @@ class VoiceService:
         Runtime and adapter messages are English (for logs and the dashboard).
         Speak a short Chinese acknowledgement instead of mixed-language replies.
         """
-        if isinstance(text, str) and self._CJK.search(text):
-            return text
+        if isinstance(text, str):
+            if not success and "context deadline exceeded" in text.casefold():
+                return TIMEOUT_REPLY
+            if self._CJK.search(text):
+                return text
         return "好的，已完成。" if success else "抱歉，这个操作没有成功。"
 
     def _clear_audio(self, *, clear_sink: bool = True) -> None:

@@ -153,23 +153,52 @@ def _pulse_card_input_profiles(card_text: str) -> tuple[str, str, list[str]]:
     return card_name, active, profiles
 
 
+def _pulse_card_source_present(card_name: str, source_names: Sequence[str]) -> bool:
+    """True when Pulse already exposes a source belonging to ``card_name``."""
+    # alsa_card.usb-DJI_... ↔ alsa_input.usb-DJI_....analog-stereo
+    token = card_name.removeprefix("alsa_card.").lower()
+    if not token:
+        return False
+    return any(token in name.lower() for name in source_names)
+
+
 def _ensure_pulse_usb_card_profile(pactl: str) -> None:
-    """Activate an input profile on a DJI/USB card when udev left it silent."""
+    """Activate an input profile on a DJI/USB card when udev left it silent.
+
+    After reboot Pulse sometimes keeps ``Active Profile: input:...`` while the
+    matching source is missing. Toggle the profile off/on to recreate it.
+    """
     completed = _pulse_run(pactl, "list", "cards")
     if completed is None or completed.returncode != 0 or not completed.stdout.strip():
         return
+    source_names = [record.get("name", "") for record in _pulse_source_records(pactl)]
     blocks = completed.stdout.split("Card #")
     for block in blocks[1:]:
         card_name, active, profiles = _pulse_card_input_profiles(block)
         marker = " ".join((card_name, block[:400]))
         if not card_name or not _is_preferred_wireless_mic(marker):
             continue
-        if active not in ("", "off") and active.startswith("input:"):
+        if not profiles:
             continue
+        has_source = _pulse_card_source_present(card_name, source_names)
+        if has_source and active not in ("", "off") and active.startswith("input:"):
+            continue
+        if has_source and active not in ("", "off"):
+            continue
+        # Ghost profile (active input, no source) or profile still off.
+        if active not in ("", "off"):
+            _pulse_run(pactl, "set-card-profile", card_name, "off")
         for profile in profiles:
             result = _pulse_run(pactl, "set-card-profile", card_name, profile)
             if result is not None and result.returncode == 0:
                 break
+
+
+def _pulse_unmute_source(pactl: str, source: str) -> None:
+    """Clear soft mute on a capture source; ignore failures on older Pulse builds."""
+    if not source:
+        return
+    _pulse_run(pactl, "set-source-mute", source, "0")
 
 
 def _pulse_usb_source() -> str | None:
@@ -189,8 +218,10 @@ def _pulse_usb_source() -> str | None:
         if name in usb_sources and _is_preferred_wireless_mic(
             " ".join((name, record.get("description", ""), record.get("device.product.name", ""), record.get("udev.id", "")))
         ):
+            _pulse_unmute_source(pactl, name)
             return name
     if usb_sources:
+        _pulse_unmute_source(pactl, usb_sources[0])
         return usb_sources[0]
     # Fall back to the short listing used by older Pulse builds / tests.
     completed = _pulse_run(pactl, "list", "sources", "short")
@@ -209,8 +240,12 @@ def _pulse_usb_source() -> str | None:
             short_sources.append(name)
     for name in short_sources:
         if _is_preferred_wireless_mic(name):
+            _pulse_unmute_source(pactl, name)
             return name
-    return short_sources[0] if short_sources else None
+    if short_sources:
+        _pulse_unmute_source(pactl, short_sources[0])
+        return short_sources[0]
+    return None
 
 
 def _pulse_source_exists(name: str) -> bool:

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from robotsoul.voice.speech_api import SpeechConfig, SpeechEndpoint
+from robotsoul.voice.speech_api import COSYVOICE_ZERO_SHOT, SpeechConfig, SpeechEndpoint
 
 
 MODEL_IDS = {
@@ -85,8 +85,12 @@ def _endpoint(value: object, name: str, *, include_voice: bool) -> SpeechEndpoin
     required = {"base_url", "model", "timeout_seconds", "api_key_env"}
     if include_voice:
         required = required | {"voice"}
-    if not isinstance(value, dict) or set(value) != required:
+    optional = {"protocol"} if include_voice else set()
+    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
         raise ValueError(f"speech.{name} has missing or unsupported fields")
+    protocol = value.get("protocol", "openai")
+    if protocol not in ("openai", COSYVOICE_ZERO_SHOT):
+        raise ValueError(f"speech.{name}.protocol must be openai or {COSYVOICE_ZERO_SHOT}")
     voice = _short_text(value["voice"], f"speech.{name}.voice") if include_voice else ""
     api_key_env = value["api_key_env"]
     if not isinstance(api_key_env, str) or not _ENV_NAME.fullmatch(api_key_env):
@@ -97,6 +101,7 @@ def _endpoint(value: object, name: str, *, include_voice: bool) -> SpeechEndpoin
         timeout_seconds=_timeout(value["timeout_seconds"], f"speech.{name}.timeout_seconds"),
         voice=voice,
         api_key_env=api_key_env,
+        protocol=protocol,
     )
 
 
@@ -109,6 +114,8 @@ def _endpoint_document(endpoint: SpeechEndpoint, *, include_voice: bool) -> dict
     }
     if include_voice:
         document["voice"] = endpoint.voice
+        if endpoint.protocol != "openai":
+            document["protocol"] = endpoint.protocol
     return document
 
 

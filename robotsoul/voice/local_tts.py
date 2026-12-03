@@ -21,7 +21,7 @@ from threading import Event, Lock, Thread, current_thread
 from urllib.request import urlopen
 
 from robotsoul.runlog import log as runtime_log
-from robotsoul.voice.speech_api import SpeechConfig, SpeechEndpoint
+from robotsoul.voice.speech_api import COSYVOICE_ZERO_SHOT, SpeechConfig, SpeechEndpoint
 
 
 LOCAL_TTS_MODEL = "xiao_ya"
@@ -33,7 +33,9 @@ _PREFERRED_PORT = 9100
 
 
 def tts_is_configured(endpoint: SpeechEndpoint) -> bool:
-    """True when a file URL or ROBOTSOUL_TTS_BASE_URL already selects a TTS server."""
+    """True when a remote protocol or URL was explicitly selected."""
+    if endpoint.protocol == COSYVOICE_ZERO_SHOT:
+        return True
     if os.environ.get("ROBOTSOUL_TTS_BASE_URL", "").strip():
         return True
     return bool(endpoint.base_url.strip())
@@ -243,7 +245,7 @@ def _terminate(process: subprocess.Popen[str]) -> None:
     if process.poll() is not None:
         return
     pid = getattr(process, "pid", 0) or 0
-    if pid > 1:
+    if os.name == "posix" and pid > 1:
         try:
             if os.getpgid(pid) == pid:
                 os.killpg(pid, signal.SIGTERM)

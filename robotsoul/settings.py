@@ -56,6 +56,9 @@ def default_operators_path() -> Path:
 
 
 def default_llm_path() -> Path:
+    configured = os.environ.get("ROBOTSOUL_LLM_CONFIG", "").strip()
+    if configured:
+        return Path(configured).expanduser()
     return PROJECT_ROOT / "config" / "llm.json"
 
 
@@ -66,6 +69,9 @@ def default_robot_config_path() -> Path:
 
 
 def default_voice_config_path() -> Path:
+    configured = os.environ.get("ROBOTSOUL_VOICE_CONFIG", "").strip()
+    if configured:
+        return Path(configured).expanduser()
     project_config = PROJECT_ROOT / "config" / "voice.json"
     packaged_config = PACKAGED_DATA / "voice.json"
     return project_config if project_config.is_file() else packaged_config

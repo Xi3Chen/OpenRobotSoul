@@ -36,6 +36,7 @@ const (
 	defaultSummaryMaxTokens = 4096
 	defaultAPIMethod        = "chat/completions"
 	defaultThinkingLevel    = "off"
+	miniMaxFlashModel       = "minimax-m31-flash"
 )
 
 type dialogueOptions struct {
@@ -112,10 +113,17 @@ func loadProvider(path string) (providers.LLMProvider, string, time.Duration, di
 		APIBase: strings.TrimRight(settings.BaseURL, "/"), RequestTimeout: settings.TimeoutSeconds,
 		APIKeys: config.SimpleSecureStrings(settings.APIKey), ThinkingLevel: settings.ThinkingLevel,
 	}
-	// DeepSeek-flash defaults to hidden reasoning. Force the request body off when
-	// configured, including summary/review calls that bypass AgentLoop options.
+	// Apply the model's wire controls to decision, review and summary requests.
 	if settings.ThinkingLevel == "off" {
-		modelConfig.ExtraBody = map[string]any{"thinking": map[string]any{"type": "disabled"}}
+		if providerName == "openai" && settings.Model == miniMaxFlashModel {
+			modelConfig.ExtraBody = map[string]any{
+				"reasoning_effort":      "low",
+				"thinking_token_budget": 0,
+				"include_reasoning":     false,
+			}
+		} else {
+			modelConfig.ExtraBody = map[string]any{"thinking": map[string]any{"type": "disabled"}}
+		}
 	}
 	provider, model, err := providers.CreateProviderFromConfig(modelConfig)
 	return provider, model, time.Duration(settings.TimeoutSeconds) * time.Second, dialogueOptions{
@@ -195,6 +203,9 @@ func (p *guardedProvider) Chat(ctx context.Context, messages []providers.Message
 	if (response.FinishReason == "length" || response.FinishReason == "max_tokens") && purpose != purposeSummary {
 		return deny(&codedError{"incomplete_response", "model response exceeded its output budget"})
 	}
+	if model == miniMaxFlashModel {
+		response.Content = miniMaxVisibleContent(response.Content)
+	}
 	if purpose == purposeDecision {
 		if _, err = parseDecision(response.Content); err != nil {
 			return deny(err)
@@ -219,6 +230,9 @@ func (p *guardedProvider) complete(ctx context.Context, messages []providers.Mes
 	if purpose == purposeDecision && canStream && emitter != nil {
 		speaker := &replySpeaker{emit: emitter}
 		response, err := streamer.ChatStream(ctx, cloned, nil, model, options, func(accumulated string) {
+			if model == miniMaxFlashModel {
+				accumulated = miniMaxVisibleContent(accumulated)
+			}
 			speaker.Feed(accumulated)
 		})
 		if err != nil && !speaker.spoken() {
@@ -227,6 +241,24 @@ func (p *guardedProvider) complete(ctx context.Context, messages []providers.Mes
 		return response, err
 	}
 	return p.inner.Chat(ctx, cloned, nil, model, options)
+}
+
+// The MiniMax endpoint can prefix content with an inline thinking block even
+// when its reasoning token budget is zero. Only strip a leading block.
+func miniMaxVisibleContent(content string) string {
+	const open, close = "<mm:think>", "</mm:think>"
+	text := strings.TrimSpace(content)
+	if strings.HasPrefix(text, open) {
+		_, answer, complete := strings.Cut(text[len(open):], close)
+		if !complete {
+			return ""
+		}
+		return strings.TrimSpace(answer)
+	}
+	if strings.HasPrefix(open, text) || strings.HasPrefix(close, text) {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(text, close))
 }
 
 func parseObject(content string) (map[string]any, error) {

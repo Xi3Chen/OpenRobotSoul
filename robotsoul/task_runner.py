@@ -8,7 +8,7 @@ from math import isfinite
 from pathlib import Path
 from queue import Empty, Queue
 import sqlite3
-from threading import Condition, Event, RLock, Thread, Timer
+from threading import Condition, Event, Lock, RLock, Thread, Timer
 import time
 from typing import Any, Callable
 from uuid import uuid4
@@ -98,6 +98,7 @@ class TaskRunner:
         self._lock = RLock()
         self._changed = Condition(self._lock)
         self._queue: Queue[str | None] = Queue()
+        self._outbox_lock = Lock()
         self._closed = False
         self._active: str | None = None
         self._activation = 0
@@ -332,7 +333,7 @@ class TaskRunner:
             except Empty:
                 if self._closed:
                     return
-                self.flush_outbox()
+                self.flush_outbox(yield_to_tasks=True)
                 continue
             if task_id is None:
                 self._queue.task_done()
@@ -379,7 +380,7 @@ class TaskRunner:
                         self._storage_failure(entry, exc)
                     self._changed.notify_all()
                 self._queue.task_done()
-                self.flush_outbox()
+                self.flush_outbox(yield_to_tasks=True)
 
     def _start_deadline(self, entry: _Entry, activation: int) -> Timer | None:
         if self.clock is not None:
@@ -776,21 +777,31 @@ class TaskRunner:
             "conversation": entry.conversation.__dict__,
         }
 
-    def flush_outbox(self) -> None:
-        deliver = getattr(self.runtime.agent, "record_note", None)
+    def flush_outbox(self, *, yield_to_tasks: bool = False) -> None:
+        deliver = getattr(self.runtime.agent, "record_queued_note", None)
+        if not callable(deliver):
+            deliver = getattr(self.runtime.agent, "record_note", None)
         if not callable(deliver):
             return
-        try:
-            notes = self.store.pending_notes()
-        except sqlite3.Error:
+        if not self._outbox_lock.acquire(blocking=not yield_to_tasks):
             return
-        for event_id, _task_id, payload in notes:
+        try:
             try:
-                deliver(ConversationContext(**payload["conversation"]), event_id, payload["text"], user_text=payload.get("user_text"))
-                self.store.delivered(event_id)
-            except Exception:
-                # Delivery is independent of command execution; retry only this note.
-                continue
+                notes = self.store.pending_notes()
+            except sqlite3.Error:
+                return
+            for event_id, _task_id, payload in notes:
+                # Leave unsent results durable when a new turn is ready to run.
+                if yield_to_tasks and (self._closed or not self._queue.empty()):
+                    return
+                try:
+                    deliver(ConversationContext(**payload["conversation"]), event_id, payload["text"], user_text=payload.get("user_text"))
+                    self.store.delivered(event_id)
+                except Exception:
+                    # Delivery is independent of command execution; retry only this note.
+                    continue
+        finally:
+            self._outbox_lock.release()
 
     def close(self) -> None:
         with self._changed:
